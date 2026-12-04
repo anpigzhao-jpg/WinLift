@@ -92,15 +92,18 @@ export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$CACHE_DIR/SwiftModul
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$CLANG_MODULE_CACHE_PATH}"
 if [ "$RUN_TESTS" -eq 1 ]; then xcrun swift test --scratch-path "$CACHE_DIR/Build"; fi
 
+STAGE="$(mktemp -d "$OUTPUT_DIR/.package.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
 BINARIES=()
 for TARGET_ARCH in "${ARCHES[@]}"; do
   xcrun swift build --scratch-path "$CACHE_DIR/Build" -c release --arch "$TARGET_ARCH" --product WinLift
   BIN_DIR="$(xcrun swift build --scratch-path "$CACHE_DIR/Build" -c release --arch "$TARGET_ARCH" --show-bin-path)"
-  BINARIES+=("$BIN_DIR/WinLift")
+  # Some SwiftPM versions reuse the release output path across architectures.
+  xcrun lipo "$BIN_DIR/WinLift" -verify_arch "$TARGET_ARCH"
+  cp "$BIN_DIR/WinLift" "$STAGE/WinLift-$TARGET_ARCH"
+  BINARIES+=("$STAGE/WinLift-$TARGET_ARCH")
 done
 
-STAGE="$(mktemp -d "$OUTPUT_DIR/.package.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/WinLift.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [ "${#BINARIES[@]}" -eq 2 ]; then
