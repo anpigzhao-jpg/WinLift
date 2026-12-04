@@ -18,6 +18,10 @@ struct MainView: View {
     // Keep the drop highlight compatible with Command Line Tools without SwiftUI macros.
     private var dropTargetState = State(wrappedValue: false)
 
+    init(model: AppModel) {
+        self.model = model
+    }
+
     private var dropTargeted: Bool { dropTargetState.wrappedValue }
 
     var body: some View {
