@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+dist/
+BuildInputs/
+Cache/
+LocalBackups/
+/WinLift.app
+/运行数据（含存档）
+.DS_Store
+*.xcuserstate
+DerivedData/

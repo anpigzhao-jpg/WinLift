@@ -1,0 +1,269 @@
+import XCTest
+@testable import WinLiftCore
+
+final class WinLiftCoreTests: XCTestCase {
+    private var temporary: URL!
+
+    override func setUpWithError() throws {
+        temporary = FileManager.default.temporaryDirectory.appendingPathComponent("WinLiftTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: temporary) }
+
+    func testPEArchitecturesAndDLLDetection() throws {
+        for architecture in PEArchitecture.allCases {
+            let exe = try fixture(name: "\(architecture.rawValue).EXE", architecture: architecture)
+            XCTAssertEqual(try PEInspector.inspect(exe).architecture, architecture)
+        }
+        let dll = try fixture(name: "renamed-library.exe", dll: true)
+        XCTAssertTrue(try PEInspector.inspect(dll).isDLL)
+        XCTAssertThrowsError(try LibraryStore(root: temporary).makeEntry(for: dll))
+    }
+
+    func testMalformedAndTruncatedExecutableRejected() throws {
+        let exe = try fixture()
+        var bytes = try Data(contentsOf: exe)
+        bytes[60] = 0xff; bytes[61] = 0xff; bytes[62] = 0xff; bytes[63] = 0xff
+        try bytes.write(to: exe)
+        XCTAssertThrowsError(try PEInspector.inspect(exe))
+        try Data("MZ".utf8).write(to: exe)
+        XCTAssertThrowsError(try PEInspector.inspect(exe))
+        let text = temporary.appendingPathComponent("document.txt")
+        try Data().write(to: text)
+        XCTAssertThrowsError(try PEInspector.inspect(text))
+    }
+
+    func testOptionalHeaderAndExecutableFlagValidated() throws {
+        let exe = try fixture()
+        var bytes = try Data(contentsOf: exe)
+        bytes[64 + 24] = 0x0b; bytes[64 + 25] = 0x01 // x64 with x86 optional header
+        try bytes.write(to: exe)
+        XCTAssertThrowsError(try PEInspector.inspect(exe))
+        _ = try fixture()
+        bytes = try Data(contentsOf: exe)
+        bytes[64 + 22] = 0
+        try bytes.write(to: exe)
+        XCTAssertThrowsError(try PEInspector.inspect(exe))
+    }
+
+    func testLibraryRoundTripDoesNotCopyApplicationFiles() throws {
+        let exe = try fixture(name: "My App.exe")
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let entry = try store.makeEntry(for: exe)
+        try store.save([entry])
+        XCTAssertEqual(try store.load(), [entry])
+        XCTAssertEqual(entry.executablePath, exe.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.bottleURL(for: entry.id).path))
+        try Data("bad-json".utf8).write(to: store.root.appendingPathComponent("library.json"))
+        XCTAssertThrowsError(try store.load(), "Corrupt state must never silently replace the user's library")
+    }
+
+    func testWineArgumentsPreservePathsAndIndependentPrefix() throws {
+        let exe = try fixture(name: "game '; $(touch PWNED) 中文.exe")
+        let runtime = try fakeRuntime()
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let entry = try store.makeEntry(for: exe)
+        let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(plan.arguments, [exe.path])
+        XCTAssertEqual(plan.workingDirectory.path, temporary.path)
+        XCTAssertEqual(plan.environment["WINEPREFIX"], store.bottleURL(for: entry.id).path)
+        XCTAssertNotNil(plan.preparation)
+        let other = try store.makeEntry(for: exe)
+        XCTAssertNotEqual(store.bottleURL(for: entry.id), store.bottleURL(for: other.id))
+    }
+
+    func testReadyWinePrefixSkipsInitialization() throws {
+        let entry = try LibraryStore(root: temporary).makeEntry(for: fixture())
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let prefix = store.bottleURL(for: entry.id)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        XCTAssertNotNil(try LaunchPlan.make(entry: entry, runtime: fakeRuntime(), bottle: nil, store: store).preparation)
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+        XCTAssertNil(try LaunchPlan.make(entry: entry, runtime: fakeRuntime(), bottle: nil, store: store).preparation)
+    }
+
+    func testInstalledExecutableReusesItsInitializedWinLiftBottle() throws {
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let prefix = store.bottleURL(for: UUID())
+        let exe = prefix.appendingPathComponent("drive_c/Program Files/App.exe")
+        try FileManager.default.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture(), to: exe)
+        let entry = try store.makeEntry(for: exe)
+        let runtime = try fakeRuntime()
+
+        let fresh = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(fresh.prefix, store.bottleURL(for: entry.id))
+
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+
+        let installed = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(installed.prefix?.path, prefix.resolvingSymlinksInPath().path)
+        XCTAssertEqual(installed.environment["WINEPREFIX"], installed.prefix?.path)
+        XCTAssertNil(installed.preparation)
+    }
+
+    func testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides() throws {
+        let exe = try fixture()
+        let entry = try LibraryStore(root: temporary).makeEntry(for: exe)
+        let wine = try fakeRuntime()
+        let cx = WineRuntime(name: "CrossOver", executableURL: wine.executableURL, kind: .crossOver)
+        let store = LibraryStore(root: temporary)
+        let bottle = "Gaming ' $(touch PWNED)"
+        let plan = try LaunchPlan.make(entry: entry, runtime: cx, bottle: bottle, store: store, availableBottles: [bottle])
+        XCTAssertEqual(plan.arguments, ["--bottle", bottle, "--wait-children", "--workdir", exe.deletingLastPathComponent().path,
+                                       "--start", exe.path])
+        XCTAssertNil(plan.environment["WINEPREFIX"])
+        XCTAssertNil(plan.preparation)
+        XCTAssertNil(plan.prefix)
+        XCTAssertThrowsError(try LaunchPlan.make(entry: entry, runtime: cx, bottle: nil, store: store))
+        XCTAssertThrowsError(try LaunchPlan.make(entry: entry, runtime: cx, bottle: "../invalid", store: store))
+        XCTAssertThrowsError(try LaunchPlan.make(entry: entry, runtime: cx, bottle: "Missing Bottle", store: store, availableBottles: []))
+    }
+
+    func testWindowsARM64FailsWithUsefulError() throws {
+        let entry = try LibraryStore(root: temporary).makeEntry(for: fixture(architecture: .arm64))
+        XCTAssertThrowsError(try LaunchPlan.make(entry: entry, runtime: fakeRuntime(), bottle: nil,
+                                               store: LibraryStore(root: temporary))) { error in
+            XCTAssertEqual(error as? WinLiftError, .unsupportedARMExecutable)
+        }
+    }
+
+    func testRuntimeDiscoveryPrefersExplicitBinary() throws {
+        let runtime = try fakeRuntime()
+        let found = RuntimeDiscovery.discover(customPath: runtime.executableURL.path)
+        XCTAssertEqual(found.first?.executableURL, runtime.executableURL)
+        XCTAssertEqual(found.first?.kind, .wine)
+        XCTAssertTrue(RuntimeDiscovery.discover(customPath: "/nonexistent/wine").allSatisfy { $0.executableURL.path != "/nonexistent/wine" })
+    }
+
+    func testRuntimeProbeCapturesVersion() async throws {
+        let runtime = try fakeRuntime(script: "#!/bin/sh\nprintf 'wine-test-1.0\\n'\n")
+        let version = try await RuntimeProbe.check(runtime)
+        XCTAssertEqual(version, "wine-test-1.0")
+    }
+
+    func testRuntimeProbeDeadlineKillsEngineIgnoringTermination() async throws {
+        let runtime = try fakeRuntime(script: "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n")
+        let start = Date()
+        do {
+            _ = try await RuntimeProbe.check(runtime, timeout: 0.2)
+            XCTFail("The probe must fail on a nonresponsive engine")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("超时"))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+    }
+
+    func testActualProcessReceivesLiteralPathAndPreservedWorkingDirectory() throws {
+        let exe = try fixture(name: "game '; $(touch PWNED) 中文.exe")
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let entry = try store.makeEntry(for: exe)
+        let runtime = try fakeRuntime(script: "#!/bin/sh\nprintf 'ARG:%s\\nPWD:%s\\n' \"$1\" \"$PWD\"\n")
+        let boot = runtime.executableURL.deletingLastPathComponent().appendingPathComponent("wineboot")
+        try script("#!/bin/sh\ntouch \"$WINEPREFIX/system.reg\"\n", at: boot)
+        let launcher = WineLauncher(root: store.root)
+        let done = expectation(description: "Launch finishes")
+        let transcript = EventTranscript()
+        try launcher.launch(entry: entry, runtime: runtime) { event in
+            transcript.append(event)
+            switch event {
+            case .finished:
+                XCTAssertFalse(launcher.isRunning(entryID: entry.id), "Terminal callbacks must permit an immediate relaunch")
+                done.fulfill()
+            case .failed: done.fulfill()
+            default: break
+            }
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertTrue(transcript.events.contains(.preparing))
+        XCTAssertTrue(transcript.events.contains(.running))
+        XCTAssertTrue(transcript.events.contains(.finished(0)))
+        let log = try String(contentsOf: store.logURL(for: entry.id))
+        XCTAssertTrue(log.contains("ARG:\(exe.path)"), log)
+        XCTAssertTrue(log.contains("PWD:\(temporary.path)"), log)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.appendingPathComponent("PWNED").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.bottleURL(for: entry.id).appendingPathComponent(".winlift-ready").path))
+    }
+
+    func testDuplicateLaunchRejectedAndStopCancelsCurrentProcess() throws {
+        let entry = try LibraryStore(root: temporary).makeEntry(for: fixture())
+        let runtime = try fakeRuntime(script: "#!/bin/sh\nexec sleep 20\n")
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let prefix = store.bottleURL(for: entry.id)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+        let launcher = WineLauncher(root: store.root)
+        let running = expectation(description: "Running")
+        let cancelled = expectation(description: "Cancelled")
+        try launcher.launch(entry: entry, runtime: runtime) { event in
+            if event == .running { running.fulfill() }
+            if event == .stopped { cancelled.fulfill() }
+        }
+        wait(for: [running], timeout: 3)
+        XCTAssertTrue(launcher.isRunning(entryID: entry.id))
+        XCTAssertThrowsError(try launcher.launch(entry: entry, runtime: runtime) { _ in })
+        launcher.stop(entryID: entry.id)
+        wait(for: [cancelled], timeout: 3)
+    }
+
+    func testDetachedChildOutputDoesNotBlockLauncherCompletion() throws {
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let entry = try store.makeEntry(for: fixture())
+        let prefix = store.bottleURL(for: entry.id)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+        // swift-corelibs Foundation on Linux monitors an inherited socket FD.
+        // A detached child closes non-stdio descriptors so that implementation
+        // detail cannot delay Process termination; stdout/stderr stay open to
+        // exercise the independent output-pump lifetime on every platform.
+        let runtime = try fakeRuntime(script: "#!/bin/bash\n(for ((fd=3; fd<256; fd++)); do eval \"exec $fd>&-\"; done; sleep 2; printf 'detached child still alive\\n') &\nprintf 'wrapper exiting\\n'\nexit 0\n")
+        let launcher = WineLauncher(root: store.root)
+        let done = expectation(description: "Wrapper exits without waiting for child stdout EOF")
+        let child = expectation(description: "Detached child keeps a working stdout pipe")
+        try launcher.launch(entry: entry, runtime: runtime) { event in
+            if event == .finished(0) { done.fulfill() }
+            if case .output(let text) = event, text.contains("detached child still alive") { child.fulfill() }
+        }
+        wait(for: [done], timeout: 1.5)
+        wait(for: [child], timeout: 3)
+    }
+
+    private func fixture(name: String = "test.exe", architecture: PEArchitecture = .x64, dll: Bool = false) throws -> URL {
+        var bytes = Data(repeating: 0, count: 512)
+        bytes[0] = 0x4d; bytes[1] = 0x5a; bytes[60] = 64
+        bytes[64] = 0x50; bytes[65] = 0x45
+        let machine: UInt16 = architecture == .x86 ? 0x014c : architecture == .x64 ? 0x8664 : 0xaa64
+        bytes[68] = UInt8(machine & 0xff); bytes[69] = UInt8(machine >> 8)
+        bytes[84] = architecture == .x86 ? 224 : 240
+        bytes[86] = 0x02; bytes[87] = dll ? 0x20 : 0
+        bytes[88] = 0x0b; bytes[89] = architecture == .x86 ? 0x01 : 0x02
+        let url = temporary.appendingPathComponent(name)
+        try bytes.write(to: url)
+        return url
+    }
+
+    private func fakeRuntime(script text: String = "#!/bin/sh\nexit 0\n") throws -> WineRuntime {
+        let bin = temporary.appendingPathComponent("Engine With Spaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let url = bin.appendingPathComponent("wine")
+        try script(text, at: url)
+        return WineRuntime(name: "Test Wine", executableURL: url, kind: .wine)
+    }
+
+    private func script(_ text: String, at url: URL) throws {
+        try Data(text.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+}
+
+private final class EventTranscript: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values = [LaunchEvent]()
+    var events: [LaunchEvent] { lock.lock(); defer { lock.unlock() }; return values }
+    func append(_ event: LaunchEvent) { lock.lock(); defer { lock.unlock() }; values.append(event) }
+}

@@ -1,0 +1,66 @@
+# 轻启 WinLift
+
+**WinLift 是面向 Apple 芯片 Mac 的原生 Windows 程序启动器。** 它把 EXE 和已安装的 Steam 游戏放进同一个启动栏，并提供逐游戏的图形后端、低延迟和性能基准设置。搭配 Mach9，在支持的 Mac 上可通过 Wine 和 FEX 运行 Windows x86、x64 程序，无需 Rosetta。
+
+WinLift is a native macOS launcher for Windows executables and installed Steam games, with per-game Wine settings, frame timing, and benchmark comparisons.
+
+## 能做什么
+
+- **管理 EXE 和 Steam 游戏。** 拖入 EXE 即可添加，启动栏会显示其 Windows 架构。添加 WinLift 容器里的 `steam.exe` 后，可导入已安装的游戏，并按 Steam AppID 加载它们的独立配置。
+- **为每款游戏配置运行方式。** 可选 Direct3D 后端、鼠标输入路径、DX12 帧队列和 Metal HUD。具备相应后端时，还可尝试 DXMT 空间升频与 FEX JIT 缓存。
+- **记录和对比性能。** 在支持 `metalperftrace` 的 macOS 上，记录实际呈现的 FPS、GPU 时间、CPU 路径时间和 GPU 完成后的呈现时间。Vulkan 逐帧记录可额外计算提交间隔的 P95/P99。可随基准记录录像实测的鼠标到画面延迟。
+- **自动试调 Vulkan 帧间隔。** 对兼容的 Vulkan 和经 Vulkan 呈现的 DX12 游戏，WinLift 会在开启自动调度时试用帧率上限，并在效果退步时撤回。低输入延迟模式会关闭 WinLift 在呈现前加入的限帧等待。
+
+## 系统和引擎
+
+| 功能 | 要求 |
+| --- | --- |
+| WinLift 启动器 | macOS 13 或更新版本。默认构建为 Apple 芯片的 arm64 版本。 |
+| 内置 Mach9 | Apple 芯片和 macOS 26.4 或更新版本。已有经过签名的 Mach9 Wine 构建。 |
+| Vulkan 自动调度和逐帧记录 | 构建时加入 Mach9 和 Vulkan-Headers。 |
+| Metal 性能基准 | 系统提供 `/usr/bin/metalperftrace`。 |
+| 外部引擎 | 可在「运行设置」选择已安装的 Wine 或 CrossOver。按游戏的 Mach9 配置和 Steam 导入流程适用于内置引擎。 |
+
+在 Mach9 中，DX9 由 mtld3d 转为 Metal，DX10/11 由 DXMT 转为 Metal，DX12 经 vkd3d-proton 和 KosmicKrisp 呈现，Windows Vulkan 由 KosmicKrisp 转为 Metal。游戏本身需要支持所选 API。兼容性视游戏、反作弊、DRM、引擎和 macOS 版本而定。 [Mach9 引擎文档](https://github.com/athei/mach9/blob/v0.4.0/docs/internals.md)
+
+## 从源码构建
+
+安装 macOS Command Line Tools（Swift 5.9 或更新版本），在项目目录运行以下命令。也可以双击 `Build.command`，在 Finder 中打开 `dist/本机版` 的构建结果。
+
+```sh
+./scripts/build-macos.sh --arch native
+```
+
+上面的命令在干净的源码检出中生成启动器。要构建带 Mach9 和 Vulkan 调度模块的版本，从上游下载 `wine-v0.4.0-macos-arm64.tar.xz` 和 Vulkan-Headers v1.4.321，解压后提供 `wine` 目录和头文件的 `include` 目录。 [Mach9 v0.4.0](https://github.com/athei/mach9/releases/tag/v0.4.0) · [Vulkan-Headers v1.4.321](https://github.com/KhronosGroup/Vulkan-Headers/releases/tag/v1.4.321)
+
+```sh
+./scripts/build-macos.sh --arch arm64 \
+  --wine-runtime "/path/to/wine" \
+  --vulkan-headers "/path/to/Vulkan-Headers/include"
+```
+
+脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。命令行产物默认放在 `dist`，可用 `--output-dir` 指定位置。仅安装命令行工具、缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。默认产物为本机临时签名，分发给其他用户时需要按发布方式处理 Developer ID 签名和公证。
+
+## 第一次使用
+
+1. 打开 WinLift，在「运行设置」选择内置 Mach9 或本机安装的引擎。
+2. 拖入信任的 Windows EXE，或先添加已装进 WinLift Wine 容器的 `steam.exe`，再点「导入 Steam 游戏」。
+3. 打开游戏卡片上的「性能」，保存所需配置。升级后首次使用 Steam 游戏规则时，从 WinLift 重启 Steam。规则随后在游戏下次启动时生效。
+4. 要对比设置，先用「设为无调度基线」，保存并重新启动游戏。固定相同路线、画质、分辨率和刷新率，每套配置录三轮，冷缓存与热缓存分别比较。
+
+### 文件和缓存
+
+| 位置 | 内容 |
+| --- | --- |
+| `dist/` | 本机生成的应用与 ZIP |
+| `Cache/Build`、`Cache/SwiftModules` | 可重建的编译缓存 |
+| `Cache/Rendering/<游戏>/<引擎指纹>/` | 按游戏和后端存放的运行缓存。独立安装时使用 `~/Library/Caches/WinLift`。 |
+| `~/Library/Application Support/WinLift/` | 启动栏、Wine 容器、游戏配置、日志和基准历史 |
+
+退出游戏和编译任务后，可在「运行设置 → 可清理缓存」清理缓存。游戏安装和存档通常位于各自的 Wine 容器或游戏目录。
+
+## 验证与许可证
+
+GitHub Actions 在 macOS 上执行核心测试，构建无内置引擎的 universal 启动器，并将 ZIP 保存为该次运行的产物。已有本机验证覆盖 Steam 游戏导入、DX11 Metal 指标、DX12 2 帧队列和 Vulkan 逐帧统计。M1 Pro 上《Scritchy Scratchy》的 DX11 启动画面在 1920×1200 下三轮中位数为约 86 FPS，供同机、同场景对比使用。
+
+WinLift 源码使用 [MIT 许可证](LICENSE)。Mach9、Wine 和其他第三方引擎分别适用各自的许可证。此仓库提供 WinLift 源码与构建脚本，Mach9 运行时来自上游发行包。

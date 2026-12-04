@@ -1,0 +1,57 @@
+[0/1] Planning build
+Building for debugging...
+[0/4] Write sources
+[2/4] Write swift-version--1BFE2571513604B1.txt
+[4/7] Compiling WinLiftCore Launcher.swift
+[5/7] Compiling WinLiftCore Runtime.swift
+[6/7] Emitting module WinLiftCore
+[8/16] Compiling WinLiftCoreTests WinLiftCoreTests.swift
+[9/16] Emitting module WinLiftCoreTests
+[10/16] /workspace/WinLift/.build/x86_64-unknown-linux-gnu/debug/WinLiftPackageDiscoveredTests.derived/all-discovered-tests.swift
+[11/17] Write sources
+[13/20] Emitting module WinLiftPackageDiscoveredTests
+[14/20] Compiling WinLiftPackageDiscoveredTests all-discovered-tests.swift
+[15/20] Compiling WinLiftPackageDiscoveredTests WinLiftCoreTests.swift
+[16/18] Write Objects.LinkFileList
+[17/18] Linking WinLiftPackageTests.xctest
+Build complete! (3.22s)
+Test Suite 'All tests' started at 2026-12-03 10:35:43.439
+Test Suite 'debug.xctest' started at 2026-12-03 10:35:43.443
+Test Suite 'WinLiftCoreTests' started at 2026-12-03 10:35:43.443
+Test Case 'WinLiftCoreTests.testActualProcessReceivesLiteralPathAndPreservedWorkingDirectory' started at 2026-12-03 10:35:43.443
+Test Case 'WinLiftCoreTests.testActualProcessReceivesLiteralPathAndPreservedWorkingDirectory' passed (0.015 seconds)
+Test Case 'WinLiftCoreTests.testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides' started at 2026-12-03 10:35:43.458
+Test Case 'WinLiftCoreTests.testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides' passed (0.003 seconds)
+Test Case 'WinLiftCoreTests.testDetachedChildOutputDoesNotBlockLauncherCompletion' started at 2026-12-03 10:35:43.461
+Test Case 'WinLiftCoreTests.testDetachedChildOutputDoesNotBlockLauncherCompletion' passed (2.011 seconds)
+Test Case 'WinLiftCoreTests.testDuplicateLaunchRejectedAndStopCancelsCurrentProcess' started at 2026-12-03 10:35:45.472
+Test Case 'WinLiftCoreTests.testDuplicateLaunchRejectedAndStopCancelsCurrentProcess' passed (1.006 seconds)
+Test Case 'WinLiftCoreTests.testLibraryRoundTripDoesNotCopyApplicationFiles' started at 2026-12-03 10:35:46.478
+Test Case 'WinLiftCoreTests.testLibraryRoundTripDoesNotCopyApplicationFiles' passed (0.005 seconds)
+Test Case 'WinLiftCoreTests.testMalformedAndTruncatedExecutableRejected' started at 2026-12-03 10:35:46.483
+Test Case 'WinLiftCoreTests.testMalformedAndTruncatedExecutableRejected' passed (0.002 seconds)
+Test Case 'WinLiftCoreTests.testOptionalHeaderAndExecutableFlagValidated' started at 2026-12-03 10:35:46.485
+Test Case 'WinLiftCoreTests.testOptionalHeaderAndExecutableFlagValidated' passed (0.003 seconds)
+Test Case 'WinLiftCoreTests.testPEArchitecturesAndDLLDetection' started at 2026-12-03 10:35:46.487
+Test Case 'WinLiftCoreTests.testPEArchitecturesAndDLLDetection' passed (0.004 seconds)
+Test Case 'WinLiftCoreTests.testReadyWinePrefixSkipsInitialization' started at 2026-12-03 10:35:46.491
+Test Case 'WinLiftCoreTests.testReadyWinePrefixSkipsInitialization' passed (0.004 seconds)
+Test Case 'WinLiftCoreTests.testRuntimeDiscoveryPrefersExplicitBinary' started at 2026-12-03 10:35:46.495
+Test Case 'WinLiftCoreTests.testRuntimeDiscoveryPrefersExplicitBinary' passed (0.002 seconds)
+Test Case 'WinLiftCoreTests.testRuntimeProbeCapturesVersion' started at 2026-12-03 10:35:46.498
+Test Case 'WinLiftCoreTests.testRuntimeProbeCapturesVersion' passed (0.005 seconds)
+Test Case 'WinLiftCoreTests.testRuntimeProbeDeadlineKillsEngineIgnoringTermination' started at 2026-12-03 10:35:46.502
+Test Case 'WinLiftCoreTests.testRuntimeProbeDeadlineKillsEngineIgnoringTermination' passed (0.705 seconds)
+Test Case 'WinLiftCoreTests.testWindowsARM64FailsWithUsefulError' started at 2026-12-03 10:35:47.207
+Test Case 'WinLiftCoreTests.testWindowsARM64FailsWithUsefulError' passed (0.003 seconds)
+Test Case 'WinLiftCoreTests.testWineArgumentsPreservePathsAndIndependentPrefix' started at 2026-12-03 10:35:47.211
+Test Case 'WinLiftCoreTests.testWineArgumentsPreservePathsAndIndependentPrefix' passed (0.002 seconds)
+Test Suite 'WinLiftCoreTests' passed at 2026-12-03 10:35:47.213
+	 Executed 14 tests, with 0 failures (0 unexpected) in 3.77 (3.77) seconds
+Test Suite 'debug.xctest' passed at 2026-12-03 10:35:47.213
+	 Executed 14 tests, with 0 failures (0 unexpected) in 3.77 (3.77) seconds
+Test Suite 'All tests' passed at 2026-12-03 10:35:47.214
+	 Executed 14 tests, with 0 failures (0 unexpected) in 3.77 (3.77) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.0.3 (18c42c19cac3faf)
+✔ Test run with 0 tests passed after 0.001 seconds.

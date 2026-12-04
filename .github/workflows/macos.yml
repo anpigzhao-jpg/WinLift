@@ -1,0 +1,26 @@
+name: macOS build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain
+        run: swift --version
+      - name: Core tests and universal launcher
+        run: ./scripts/build-macos.sh --arch universal
+      - name: Upload application
+        uses: actions/upload-artifact@v7
+        with:
+          name: WinLift-macos-universal
+          path: dist/WinLift-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 14

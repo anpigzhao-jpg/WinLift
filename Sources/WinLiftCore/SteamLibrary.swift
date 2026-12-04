@@ -1,0 +1,157 @@
+import Foundation
+
+public struct SteamGame: Codable, Equatable, Sendable {
+    public let appID: UInt32
+    public let installationPath: String
+
+    public init(appID: UInt32, installationPath: String) {
+        self.appID = appID
+        self.installationPath = installationPath
+    }
+}
+
+public enum SteamLibrary {
+    public static func installedGames(client: AppEntry, store: LibraryStore) -> [AppEntry] {
+        let executable = URL(fileURLWithPath: client.executablePath)
+        guard client.steamGame == nil, executable.lastPathComponent.lowercased() == "steam.exe",
+              let prefix = store.initializedBottle(containing: executable) else { return [] }
+        let files = FileManager.default
+        let steamapps = executable.deletingLastPathComponent().appendingPathComponent("steamapps")
+        let libraryFile = steamapps.appendingPathComponent("libraryfolders.vdf")
+        var libraries = [steamapps]
+        if let table = ValveKeyValues.read(libraryFile)?.object("libraryfolders") {
+            for (key, value) in table where UInt32(key) != nil {
+                let path = value.object?.string("path") ?? value.string
+                if let path, let library = WinePaths.hostURL(path, prefix: prefix) {
+                    libraries.append(library.appendingPathComponent("steamapps"))
+                }
+            }
+        }
+
+        var apps = Set<UInt32>()
+        var result: [AppEntry] = []
+        for library in libraries {
+            let manifests = (try? files.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? []
+            for manifest in manifests where manifest.pathExtension == "acf" && manifest.lastPathComponent.hasPrefix("appmanifest_") {
+                guard let installed = ValveKeyValues.read(manifest)?.object("AppState"),
+                      let id = installed.string("appid").flatMap(UInt32.init), id > 0,
+                      manifest.deletingPathExtension().lastPathComponent == "appmanifest_\(id)",
+                      let flags = installed.string("StateFlags").flatMap(UInt32.init), flags & 4 != 0,
+                      let name = installed.string("name"), !name.isEmpty,
+                      let folder = installed.string("installdir"), !folder.isEmpty,
+                      folder != ".", folder != "..", !folder.contains("/"), !folder.contains("\\"),
+                      !folder.utf8.contains(0) else { continue }
+                let path = library.appendingPathComponent("common", isDirectory: true)
+                    .appendingPathComponent(folder, isDirectory: true).resolvingSymlinksInPath()
+                var directory: ObjCBool = false
+                guard files.fileExists(atPath: path.path, isDirectory: &directory), directory.boolValue,
+                      apps.insert(id).inserted else { continue }
+                var entry = AppEntry(name: name, executablePath: client.executablePath, architecture: client.architecture)
+                entry.steamGame = SteamGame(appID: id, installationPath: path.path)
+                result.append(entry)
+            }
+        }
+        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+enum WinePaths {
+    static func hostURL(_ path: String, prefix: URL) -> URL? {
+        guard !path.utf8.contains(0) else { return nil }
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path).standardizedFileURL }
+        let absolute = path.replacingOccurrences(of: "\\", with: "/")
+        guard absolute.dropFirst(2).first == "/" else { return nil }
+        let parts = absolute.split(separator: "/")
+        guard let drive = parts.first, drive.utf8.count == 2,
+              drive.last == ":", let letter = drive.utf8.first, (65...90).contains(letter) || (97...122).contains(letter),
+              !parts.dropFirst().contains("..") else { return nil }
+        let root = prefix.appendingPathComponent("dosdevices/\(drive.lowercased())")
+        guard FileManager.default.fileExists(atPath: root.path) else { return nil }
+        return parts.dropFirst().reduce(root.resolvingSymlinksInPath()) {
+            $0.appendingPathComponent(String($1))
+        }.standardizedFileURL
+    }
+
+    static func windowsPath(_ url: URL, prefix: URL) -> String? {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let dosDevices = prefix.appendingPathComponent("dosdevices")
+        let drives = (try? FileManager.default.contentsOfDirectory(at: dosDevices, includingPropertiesForKeys: nil)) ?? []
+        let matches = drives.compactMap { drive -> (URL, Int)? in
+            let name = drive.lastPathComponent
+            guard name.utf8.count == 2, name.last == ":",
+                  let letter = name.lowercased().utf8.first, (97...122).contains(letter) else { return nil }
+            let base = drive.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            guard base != drive.standardizedFileURL.pathComponents, path.starts(with: base) else { return nil }
+            return (drive, base.count)
+        }
+        guard let (drive, depth) = matches.max(by: { $0.1 < $1.1 }) else { return nil }
+        let rest = path.dropFirst(depth)
+        guard rest.allSatisfy({ !$0.contains("\\") && !$0.contains(":") }) else { return nil }
+        return drive.lastPathComponent.uppercased() + "\\" + rest.joined(separator: "\\")
+    }
+}
+
+private indirect enum ValveKeyValues {
+    case value(String)
+    case table([String: ValveKeyValues])
+
+    var string: String? { if case .value(let value) = self { return value }; return nil }
+    var object: [String: ValveKeyValues]? { if case .table(let value) = self { return value }; return nil }
+
+    static func read(_ url: URL) -> [String: ValveKeyValues]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 2 * 1024 * 1024 + 1), data.count <= 2 * 1024 * 1024,
+              let text = String(data: data, encoding: .utf8),
+              let expression = try? NSRegularExpression(pattern: #""(?:\\.|[^"\\])*"|//[^\r\n]*|[{}]"#)
+        else { return nil }
+        let tokens = expression.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { Range($0.range, in: text).map { text[$0] } }
+            .filter { !$0.hasPrefix("//") }
+        var index = 0
+        return parse(tokens, index: &index, depth: 0)
+    }
+
+    private static func parse(_ tokens: [Substring], index: inout Int, depth: Int) -> [String: ValveKeyValues]? {
+        guard depth < 32 else { return nil }
+        var values: [String: ValveKeyValues] = [:]
+        while index < tokens.count {
+            let key = tokens[index]
+            index += 1
+            if key == "}" { return depth > 0 ? values : nil }
+            guard key.first == "\"", index < tokens.count else { return nil }
+            let value = tokens[index]
+            index += 1
+            if value == "{" {
+                guard let contents = parse(tokens, index: &index, depth: depth + 1) else { return nil }
+                values[unquote(key)] = .table(contents)
+            } else {
+                guard value.first == "\"" else { return nil }
+                values[unquote(key)] = .value(unquote(value))
+            }
+        }
+        return depth == 0 ? values : nil
+    }
+
+    private static func unquote(_ token: Substring) -> String {
+        var output = ""
+        var iterator = token.dropFirst().dropLast().makeIterator()
+        while let char = iterator.next() {
+            if char == "\\", let escaped = iterator.next() {
+                if escaped != "\\" && escaped != "\"" { output.append("\\") }
+                output.append(escaped)
+            } else {
+                output.append(char)
+            }
+        }
+        return output
+    }
+}
+
+private extension Dictionary where Key == String, Value == ValveKeyValues {
+    func field(_ name: String) -> Value? {
+        self[name] ?? first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+    func object(_ name: String) -> [String: ValveKeyValues]? { field(name)?.object }
+    func string(_ name: String) -> String? { field(name)?.string }
+}

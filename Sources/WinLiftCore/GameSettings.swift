@@ -1,0 +1,191 @@
+import Foundation
+
+public enum GraphicsBackend: String, Codable, CaseIterable, Sendable {
+    case automatic, direct3D9, direct3D11, direct3D12, vulkan, wineD3D
+
+    public var title: String {
+        switch self {
+        case .automatic: "游戏默认"
+        case .direct3D9: "DX9 / mtld3d"
+        case .direct3D11: "DX11 / DXMT"
+        case .direct3D12: "启用 DX12"
+        case .vulkan: "Vulkan / KosmicKrisp"
+        case .wineD3D: "WineD3D 兼容"
+        }
+    }
+}
+
+public enum MouseInput: String, Codable, CaseIterable, Sendable {
+    case automatic, gameController, cursor
+
+    public var title: String {
+        switch self {
+        case .automatic: "引擎默认"
+        case .gameController: "GameController 原始位移"
+        case .cursor: "macOS 光标位移"
+        }
+    }
+}
+
+public enum FrameQueue: String, Codable, CaseIterable, Sendable {
+    case automatic, engineDefault, two
+
+    public var title: String {
+        switch self {
+        case .automatic: "跟随低延迟模式"
+        case .engineDefault: "引擎默认"
+        case .two: "最多 2 帧"
+        }
+    }
+}
+
+public struct GameSettings: Codable, Equatable, Sendable {
+    public var backend: GraphicsBackend = .automatic
+    public var mouse: MouseInput = .automatic
+    public var queue: FrameQueue = .automatic
+    public var metalHUD = false
+    public var metalFX = false
+    public var fexDiskCache = false
+    public var backendDiagnostics: Bool = false
+    public var vulkanTiming: Bool = false
+    public var launchArguments = ""
+
+    public init() {}
+
+    var arguments: [String] {
+        launchArguments.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\0", with: "")
+        }.filter { !$0.isEmpty }
+    }
+}
+
+public struct PerformanceConfiguration: Codable, Equatable, Sendable {
+    public let settings: GameSettings
+    public let lowLatency: Bool
+    public let adaptive: Bool
+
+    public init(entry: AppEntry) {
+        settings = entry.gameSettings ?? GameSettings()
+        lowLatency = entry.lowInputLatency == true
+        adaptive = entry.adaptivePerformance == true
+    }
+
+    public var usesTwoFrames: Bool { settings.queue == .two || (lowLatency && settings.queue == .automatic) }
+}
+
+enum GameRules {
+    static func file(for prefix: URL, store: LibraryStore) -> URL {
+        store.root.appendingPathComponent("EngineRules", isDirectory: true)
+            .appendingPathComponent(prefix.lastPathComponent + ".rules")
+    }
+
+    static func writeSteamRules(prefix: URL, store: LibraryStore, runtime: WineRuntime,
+                                replacing entry: AppEntry? = nil) throws -> URL {
+        let url = file(for: prefix, store: store)
+        var entries = try store.load()
+        if let entry {
+            entries.removeAll { $0.id == entry.id }
+            entries.append(entry)
+        }
+        var lines: [String] = []
+        for game in entries where game.steamGame != nil {
+            let client = URL(fileURLWithPath: game.executablePath)
+            guard store.initializedBottle(containing: client)?.path == prefix.path else { continue }
+            lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store)
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(lines.joined(separator: "\n").utf8).write(to: url, options: .atomic)
+        return url
+    }
+
+    static func ruleLines(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore) -> [String] {
+        let name = URL(fileURLWithPath: entry.executablePath).lastPathComponent
+        guard !name.isEmpty, name != "*", !name.lowercased().hasPrefix("steam:") else { return [] }
+        let matcher = entry.steamGame.map { "steam:\($0.appID)" } ?? name
+        let selector = "exe=\(escaped(matcher))"
+        let config = PerformanceConfiguration(entry: entry)
+        let settings = config.settings
+        var switches: [String] = []
+        switch settings.backend {
+        case .automatic, .vulkan: break
+        case .direct3D9: switches.append("d3d9=mtld3d")
+        case .direct3D11: switches += ["dxgi=dxmt", "dll_overrides=d3d12,d3d12core="]
+        case .direct3D12: switches += ["dxgi=dxmt", "dll_overrides=d3d12,d3d12core=default"]
+        case .wineD3D: switches += ["d3d9=wined3d", "dxgi=wined3d"]
+        }
+        switch settings.mouse {
+        case .automatic: break
+        case .gameController: switches.append("gcmouse=true")
+        case .cursor: switches.append("gcmouse=false")
+        }
+        if settings.metalHUD { switches.append("metal_hud=true") }
+
+        var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, fex: settings.fexDiskCache)
+        if (name.lowercased() != "steam.exe" || entry.steamGame != nil),
+           (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
+            options["WINLIFT_FRAME_RAW_PATH"] = store.frameCaptureURL(for: entry.id).path
+            if entry.steamGame != nil {
+                options["VK_ADD_LAYER_PATH"] = layer.path
+                options["VK_INSTANCE_LAYERS"] = AdaptiveSession.layerName
+                options["WINLIFT_FRAME_LIVE_PATH"] = store.liveFrameURL(for: entry.id).path
+                if config.adaptive && !config.lowLatency {
+                    options["WINLIFT_FRAME_CONTROL"] = store.liveControlURL(for: entry.id).path
+                }
+            }
+        }
+        if settings.metalHUD {
+            options["MTL_HUD_ELEMENTS"] = "device,layersize,fps,frameinterval,gputime,presentdelay,frameintervalgraph"
+        }
+        if settings.backendDiagnostics {
+            options["VKD3D_DEBUG"] = "info"
+            options["DXMT_LOG_LEVEL"] = "info"
+            let diagnostics = WorkspacePaths.renderingCache(for: entry, runtime: runtime)
+                .appendingPathComponent("Backend", isDirectory: true)
+            if (try? FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: true)) != nil {
+                options["DXMT_LOG_PATH"] = diagnostics.path
+                options["VKD3D_LOG_FILE"] = WinePaths.windowsPath(diagnostics.appendingPathComponent("vkd3d.log"), prefix: prefix)
+            }
+        }
+        if settings.metalFX {
+            options["DXMT_METALFX_SPATIAL_SWAPCHAIN"] = "1"
+            options["DXMT_CONFIG"] = "d3d11.metalSpatialUpscaleFactor=1.25;"
+        }
+        if config.usesTwoFrames && (name.lowercased() != "steam.exe" || entry.steamGame != nil) {
+            options["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = "2"
+        }
+        var lines = switches.isEmpty ? [] : [[selector] + switches].map { $0.joined(separator: ";") }
+        lines += options.sorted { $0.key < $1.key }.map { "\(selector);env=\($0.key)=\(escaped($0.value))" }
+        if entry.steamGame != nil && !config.usesTwoFrames {
+            lines.append("\(selector);env=VKD3D_SWAPCHAIN_LATENCY_FRAMES")
+        }
+        return lines
+    }
+
+    static func cacheSettings(entry: AppEntry, runtime: WineRuntime, prefix: URL, fex: Bool) -> [String: String] {
+        let root = WorkspacePaths.renderingCache(for: entry, runtime: runtime)
+        let files = FileManager.default
+        func folder(_ name: String) -> URL? {
+            let path = root.appendingPathComponent(name, isDirectory: true)
+            do {
+                try files.createDirectory(at: path, withIntermediateDirectories: true)
+                return path
+            } catch { return nil }
+        }
+        var options: [String: String] = [
+            "MESA_SHADER_CACHE_DIR": folder("Mesa")?.path,
+            "MESA_SHADER_CACHE_MAX_SIZE": "512M",
+            "DXMT_SHADER_CACHE_PATH": folder("DXMT")?.path,
+            "VKD3D_SHADER_CACHE_PATH": folder("VKD3D").flatMap { WinePaths.windowsPath($0, prefix: prefix) }
+        ].compactMapValues { $0 }
+        if fex, let directory = folder("FEX").flatMap({ WinePaths.windowsPath($0, prefix: prefix) }) {
+            options["FEX_DISKCACHE"] = "1"
+            options["FEX_DISKCACHEPATH"] = directory
+        }
+        return options
+    }
+
+    static func escaped(_ value: String) -> String {
+        let escapes: [Unicode.Scalar: String] = ["%": "%25", ";": "%3B", ",": "%2C", "\r": "%0D", "\n": "%0A", "\0": "%00"]
+        return value.unicodeScalars.map { escapes[$0] ?? String($0) }.joined()
+    }
+}

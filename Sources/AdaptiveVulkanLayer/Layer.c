@@ -1,0 +1,330 @@
+#include <vulkan/vk_layer.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MAX_STREAMS = 8, MAX_SAMPLES = 320 };
+static const uint64_t second = UINT64_C(1000000000);
+
+typedef struct Instance {
+    void *key;
+    VkInstance handle;
+    PFN_vkGetInstanceProcAddr next;
+    PFN_GetPhysicalDeviceProcAddr physical;
+    PFN_vkDestroyInstance destroy;
+    struct Instance *link;
+} Instance;
+
+typedef struct Stream {
+    VkSwapchainKHR swapchain;
+    uint64_t id, lastPresent, windowStart, lastRead;
+    unsigned cap, count;
+    double samples[MAX_SAMPLES];
+    uint64_t rawStart;
+    unsigned rawCount, rawSamples[MAX_SAMPLES];
+} Stream;
+
+typedef struct Device {
+    void *key;
+    PFN_vkGetDeviceProcAddr next;
+    PFN_vkDestroyDevice destroy;
+    PFN_vkQueuePresentKHR present;
+    Stream streams[MAX_STREAMS];
+    struct Device *link;
+} Device;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static Instance *instances;
+static Device *devices;
+static uint64_t nextStreamID;
+
+static void *dispatchKey(const void *handle) {
+    return handle ? *(void *const *)handle : NULL;
+}
+
+static Instance *instanceFor(const void *handle) {
+    void *key = dispatchKey(handle);
+    for (Instance *entry = instances; entry; entry = entry->link)
+        if (entry->key == key) return entry;
+    return NULL;
+}
+
+static Device *deviceFor(const void *handle) {
+    void *key = dispatchKey(handle);
+    for (Device *entry = devices; entry; entry = entry->link)
+        if (entry->key == key) return entry;
+    return NULL;
+}
+
+static Stream *streamFor(Device *device, VkSwapchainKHR swapchain, uint64_t now) {
+    if (!device || !swapchain) return NULL;
+    Stream *available = NULL;
+    for (unsigned i = 0; i < MAX_STREAMS; ++i) {
+        Stream *stream = &device->streams[i];
+        if (stream->swapchain == swapchain) return stream;
+        if (!available && (!stream->swapchain || now - stream->lastPresent > 5 * second))
+            available = stream;
+    }
+    if (available) *available = (Stream){ .swapchain = swapchain, .id = ++nextStreamID };
+    return available;
+}
+
+static unsigned readCap(uint64_t streamID) {
+    const char *path = getenv("WINLIFT_FRAME_CONTROL");
+    if (!path) return 0;
+    FILE *file = fopen(path, "r");
+    if (!file) return 0;
+    long pid = 0;
+    uint64_t id = 0, expires = 0;
+    unsigned cap = 0;
+    int fields = fscanf(file, "%ld %" SCNu64 " %u %" SCNu64, &pid, &id, &cap, &expires);
+    fclose(file);
+    if (fields != 4 || pid != (long)getpid() || id != streamID || cap < 30 || cap > 144)
+        return 0;
+    uint64_t now = (uint64_t)time(NULL);
+    return expires > now && expires - now <= 10 ? cap : 0;
+}
+
+static int compareSamples(const void *a, const void *b) {
+    double lhs = *(const double *)a, rhs = *(const double *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+static void appendTelemetry(const char *key, const char *line, size_t size) {
+    const char *path = getenv(key);
+    if (!path || !size) return;
+    int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat status;
+    if (!fstat(fd, &status) && S_ISREG(status.st_mode) && status.st_size < 16 * 1024 * 1024)
+        (void)write(fd, line, size);
+    close(fd);
+}
+
+static void recordRaw(Stream *stream, uint64_t now, uint64_t interval, char *raw, size_t size) {
+    if (!stream->rawStart) stream->rawStart = now;
+    if (interval && interval <= UINT64_C(60000000000))
+        stream->rawSamples[stream->rawCount++] = (unsigned)(interval / 1000);
+    if (stream->rawCount < MAX_SAMPLES && now - stream->rawStart < second) return;
+    struct timespec realtime;
+    if (stream->rawCount && clock_gettime(CLOCK_REALTIME, &realtime) == 0) {
+        size_t offset = (size_t)snprintf(raw, size, "WINLIFT_RAW_V1 %ld %" PRIu64 " %lld.%03ld %u",
+            (long)getpid(), stream->id, (long long)realtime.tv_sec, realtime.tv_nsec / 1000000, stream->rawCount);
+        for (unsigned i = 0; i < stream->rawCount && offset < size; ++i)
+            offset += (size_t)snprintf(raw + offset, size - offset, " %u", stream->rawSamples[i]);
+        if (offset + 1 < size) {
+            raw[offset] = '\n';
+            raw[offset + 1] = '\0';
+        } else raw[0] = '\0';
+    }
+    stream->rawStart = now;
+    stream->rawCount = 0;
+}
+
+static void recordPresent(Stream *stream, uint64_t now, char *line, size_t size, char *raw, size_t rawSize) {
+    uint64_t previous = stream->lastPresent;
+    stream->lastPresent = now;
+    if (!stream->windowStart) stream->windowStart = now;
+    uint64_t interval = now > previous ? now - previous : 0;
+    if (getenv("WINLIFT_FRAME_RAW_PATH")) recordRaw(stream, now, previous ? interval : 0, raw, rawSize);
+    if (previous && interval >= 500000 && interval <= second / 4 && stream->count < MAX_SAMPLES)
+        stream->samples[stream->count++] = (double)interval / 1000000.0;
+    if (now - stream->windowStart < second) return;
+    if (stream->count >= 8) {
+        double sum = 0;
+        for (unsigned i = 0; i < stream->count; ++i) sum += stream->samples[i];
+        qsort(stream->samples, stream->count, sizeof(double), compareSamples);
+        unsigned index = (95 * stream->count + 99) / 100 - 1;
+        snprintf(line, size, "\nWINLIFT_FRAME_V1 %ld %" PRIu64 " %u %u %u %u\n",
+                 (long)getpid(), stream->id, stream->count,
+                 (unsigned)(1000 * sum / stream->count),
+                 (unsigned)(1000 * stream->samples[index]), stream->cap);
+    }
+    stream->windowStart = now;
+    stream->count = 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR *info) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&lock);
+    Device *device = deviceFor(queue);
+    PFN_vkQueuePresentKHR next = device ? device->present : NULL;
+    Stream *stream = info && info->swapchainCount == 1 ? streamFor(device, info->pSwapchains[0], now) : NULL;
+    if (stream && now - stream->lastRead >= second / 2) {
+        stream->lastRead = now;
+        unsigned cap = readCap(stream->id);
+        if (cap != stream->cap) {
+            stream->cap = cap;
+            stream->count = 0;
+            stream->windowStart = 0;
+        }
+    }
+    uint64_t deadline = stream && stream->cap && stream->lastPresent
+        ? stream->lastPresent + second / stream->cap : 0;
+    pthread_mutex_unlock(&lock);
+    if (!next) return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (deadline > now && deadline - now <= second / 30) {
+        struct timespec wait = { 0, (long)(deadline - now) };
+        while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
+    }
+    now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    VkResult result = next(queue, info);
+    if (stream && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+        char line[128], raw[3072];
+        line[0] = raw[0] = '\0';
+        pthread_mutex_lock(&lock);
+        if (stream->swapchain == info->pSwapchains[0]) recordPresent(stream, now, line, sizeof line, raw, sizeof raw);
+        pthread_mutex_unlock(&lock);
+        if (raw[0]) appendTelemetry("WINLIFT_FRAME_RAW_PATH", raw, strlen(raw));
+        if (line[0]) {
+            appendTelemetry("WINLIFT_FRAME_LIVE_PATH", line, strlen(line));
+            int fd = dup(STDERR_FILENO);
+            if (fd >= 0) {
+                if (fcntl(fd, F_SETNOSIGPIPE, 1) == 0) (void)write(fd, line, strlen(line));
+                close(fd);
+            }
+        }
+    }
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkInstance *instance) {
+    const VkBaseInStructure *node = info->pNext;
+    while (node && !(node->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO &&
+                    ((VkLayerInstanceCreateInfo *)node)->function == VK_LAYER_LINK_INFO)) node = node->pNext;
+    if (!node) return VK_ERROR_INITIALIZATION_FAILED;
+    VkLayerInstanceCreateInfo *chain = (VkLayerInstanceCreateInfo *)node;
+    VkLayerInstanceLink *link = chain->u.pLayerInfo;
+    PFN_vkGetInstanceProcAddr next = link->pfnNextGetInstanceProcAddr;
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)next(NULL, "vkCreateInstance");
+    if (!create) return VK_ERROR_INITIALIZATION_FAILED;
+    Instance *entry = calloc(1, sizeof *entry);
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    chain->u.pLayerInfo = link->pNext;
+    VkResult result = create(info, allocator, instance);
+    if (result != VK_SUCCESS) { free(entry); return result; }
+    entry->key = dispatchKey(*instance);
+    entry->handle = *instance;
+    entry->next = next;
+    entry->physical = link->pfnNextGetPhysicalDeviceProcAddr;
+    entry->destroy = (PFN_vkDestroyInstance)next(*instance, "vkDestroyInstance");
+    pthread_mutex_lock(&lock);
+    entry->link = instances;
+    instances = entry;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator) {
+    if (!instance) return;
+    pthread_mutex_lock(&lock);
+    Instance **entry = &instances;
+    while (*entry && (*entry)->key != dispatchKey(instance)) entry = &(*entry)->link;
+    Instance *removed = *entry;
+    if (removed) *entry = removed->link;
+    pthread_mutex_unlock(&lock);
+    if (removed) {
+        removed->destroy(instance, allocator);
+        free(removed);
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,
+    const VkDeviceCreateInfo *info, const VkAllocationCallbacks *allocator, VkDevice *device) {
+    const VkBaseInStructure *node = info->pNext;
+    while (node && !(node->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+                    ((VkLayerDeviceCreateInfo *)node)->function == VK_LAYER_LINK_INFO)) node = node->pNext;
+    if (!node) return VK_ERROR_INITIALIZATION_FAILED;
+    VkLayerDeviceCreateInfo *chain = (VkLayerDeviceCreateInfo *)node;
+    VkLayerDeviceLink *link = chain->u.pLayerInfo;
+    pthread_mutex_lock(&lock);
+    Instance *parent = instanceFor(physical);
+    VkInstance instance = parent ? parent->handle : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&lock);
+    if (!instance) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkCreateDevice create = (PFN_vkCreateDevice)link->pfnNextGetInstanceProcAddr(instance, "vkCreateDevice");
+    if (!create) return VK_ERROR_INITIALIZATION_FAILED;
+    Device *entry = calloc(1, sizeof *entry);
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    chain->u.pLayerInfo = link->pNext;
+    VkResult result = create(physical, info, allocator, device);
+    if (result != VK_SUCCESS) { free(entry); return result; }
+    entry->key = dispatchKey(*device);
+    entry->next = link->pfnNextGetDeviceProcAddr;
+    entry->destroy = (PFN_vkDestroyDevice)entry->next(*device, "vkDestroyDevice");
+    entry->present = (PFN_vkQueuePresentKHR)entry->next(*device, "vkQueuePresentKHR");
+    pthread_mutex_lock(&lock);
+    entry->link = devices;
+    devices = entry;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
+    if (!device) return;
+    pthread_mutex_lock(&lock);
+    Device **entry = &devices;
+    while (*entry && (*entry)->key != dispatchKey(device)) entry = &(*entry)->link;
+    Device *removed = *entry;
+    if (removed) *entry = removed->link;
+    pthread_mutex_unlock(&lock);
+    if (removed) {
+        removed->destroy(device, allocator);
+        free(removed);
+    }
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice device, const char *name) {
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)deviceProc;
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)destroyDevice;
+    pthread_mutex_lock(&lock);
+    Device *entry = deviceFor(device);
+    PFN_vkGetDeviceProcAddr next = entry ? entry->next : NULL;
+    PFN_vkQueuePresentKHR present = entry ? entry->present : NULL;
+    pthread_mutex_unlock(&lock);
+    if (!strcmp(name, "vkQueuePresentKHR")) return present ? (PFN_vkVoidFunction)queuePresent : NULL;
+    return next ? next(device, name) : NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instanceProc(VkInstance instance, const char *name) {
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)instanceProc;
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)deviceProc;
+    if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)createInstance;
+    if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)destroyInstance;
+    if (!strcmp(name, "vkCreateDevice")) return (PFN_vkVoidFunction)createDevice;
+    if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)destroyDevice;
+    if (!strcmp(name, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)queuePresent;
+    pthread_mutex_lock(&lock);
+    Instance *entry = instanceFor(instance);
+    PFN_vkGetInstanceProcAddr next = entry ? entry->next : NULL;
+    pthread_mutex_unlock(&lock);
+    return next ? next(instance, name) : NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL physicalProc(VkInstance instance, const char *name) {
+    pthread_mutex_lock(&lock);
+    Instance *entry = instanceFor(instance);
+    PFN_GetPhysicalDeviceProcAddr next = entry ? entry->physical : NULL;
+    pthread_mutex_unlock(&lock);
+    return next ? next(instance, name) : NULL;
+}
+
+__attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *version) {
+    if (!version || version->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT || version->loaderLayerInterfaceVersion < 2)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    version->loaderLayerInterfaceVersion = 2;
+    version->pfnGetInstanceProcAddr = instanceProc;
+    version->pfnGetDeviceProcAddr = deviceProc;
+    version->pfnGetPhysicalDeviceProcAddr = physicalProc;
+    return VK_SUCCESS;
+}

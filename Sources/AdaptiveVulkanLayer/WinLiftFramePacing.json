@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_WINLIFT_frame_pacing",
+    "type": "GLOBAL",
+    "library_path": "./libWinLiftFramePacing.dylib",
+    "api_version": "1.4.321",
+    "implementation_version": "1",
+    "description": "WinLift per-game frame pacing and telemetry"
+  }
+}
