@@ -221,7 +221,9 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertTrue(transcript.events.contains(.finished(0)))
         let log = try String(contentsOf: store.logURL(for: entry.id))
         XCTAssertTrue(log.contains("ARG:\(exe.path)"), log)
-        XCTAssertTrue(log.contains("PWD:\(temporary.path)"), log)
+        let workingDirectory = try XCTUnwrap(log.split(whereSeparator: \.isNewline).first { $0.hasPrefix("PWD:") }, log)
+        let reportedDirectory = URL(fileURLWithPath: String(workingDirectory.dropFirst("PWD:".count)), isDirectory: true)
+        XCTAssertEqual(reportedDirectory.resolvingSymlinksInPath().path, temporary.resolvingSymlinksInPath().path)
         XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.appendingPathComponent("PWNED").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.bottleURL(for: entry.id).appendingPathComponent(".winlift-ready").path))
     }
