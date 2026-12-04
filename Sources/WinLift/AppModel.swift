@@ -79,6 +79,7 @@ final class AppModel: ObservableObject {
     private var launchProfiles: [UUID: (PerformanceConfiguration, String)] = [:]
     private var benchmarkTask: Task<Void, Never>?
     private var steamMonitors: [UUID: SteamAdaptiveMonitor] = [:]
+    private var runningSteamRuntime: [UUID: WineRuntime] = [:]
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.timeStyle = .medium
@@ -238,6 +239,7 @@ final class AppModel: ObservableObject {
                     Task { @MainActor [weak self] in self?.handle(event, entry: entry) }
                 }
             }
+            if entry.isSteamClient { runningSteamRuntime[entry.id] = runtime }
         } catch {
             states[entry.id] = AppRunState(label: "启动失败", active: false, failed: true)
             errorMessage = error.localizedDescription
@@ -266,14 +268,17 @@ final class AppModel: ObservableObject {
             appendLog("\(entry.name) · 已启动进程")
         case .output(let output): appendLog("\(entry.name) · \(output)")
         case .finished(let code):
+            runningSteamRuntime.removeValue(forKey: entry.id)
             let success = entry.steamGame == nil ? "已结束" : "已交给 Steam"
             states[entry.id] = AppRunState(label: code == 0 ? success : "退出码 \(code)", active: false, failed: code != 0)
             if code != 0 { steamMonitors[entry.id]?.stop() }
             appendLog("\(entry.name) · 进程结束（\(code)）")
         case .stopped:
+            runningSteamRuntime.removeValue(forKey: entry.id)
             states[entry.id] = AppRunState(label: "已停止启动进程", active: false)
             appendLog("\(entry.name) · 已停止启动进程；请确认程序窗口已退出")
         case .failed(let message):
+            runningSteamRuntime.removeValue(forKey: entry.id)
             steamMonitors[entry.id]?.stop()
             states[entry.id] = AppRunState(label: "启动失败", active: false, failed: true)
             appendLog("\(entry.name) · \(message)")
@@ -285,6 +290,24 @@ final class AppModel: ObservableObject {
         states[entry.id] = AppRunState(label: "正在停止", active: true)
         launcher.stop(entryID: entry.id)
         steamMonitors[entry.id]?.stop()
+    }
+
+    func canShowSteamWindow(_ entry: AppEntry) -> Bool {
+        runningSteamRuntime[entry.id]?.kind == .wine
+            && store.initializedBottle(containing: URL(fileURLWithPath: entry.executablePath)) != nil
+    }
+
+    func showSteamWindow(_ entry: AppEntry) {
+        guard let runtime = runningSteamRuntime[entry.id], canShowSteamWindow(entry) else { return }
+        Task {
+            do {
+                try await launcher.showSteamWindow(entry: entry, runtime: runtime)
+                appendLog("\(entry.name) · 已发送显示窗口的请求")
+            } catch {
+                appendLog("\(entry.name) · 显示窗口失败：\(error.localizedDescription)")
+                errorMessage = "显示 Steam 窗口失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     func setAdaptivePerformance(_ enabled: Bool, for entry: AppEntry) {

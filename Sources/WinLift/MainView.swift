@@ -126,14 +126,16 @@ struct MainView: View {
 
     private var library: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkle").foregroundStyle(Theme.accent)
-                Text("游戏性能").fontWeight(.medium)
-                Text("在游戏卡片设置后端、低延迟与基准").foregroundStyle(Theme.muted)
-                Spacer()
-                Button("配置") { model.showSettings = true }.buttonStyle(.plain).foregroundStyle(Theme.accent)
-            }.font(.system(size: 11)).padding(13).background(Theme.panel)
-                .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 30)
+            if !model.entries.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkle").foregroundStyle(Theme.accent)
+                    Text("游戏性能").fontWeight(.medium)
+                    Text("在游戏卡片设置后端、低延迟与基准").foregroundStyle(Theme.muted)
+                    Spacer()
+                    Button("配置") { model.showSettings = true }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                }.font(.system(size: 11)).padding(13).background(Theme.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 30)
+            }
 
             if model.filteredEntries.isEmpty {
                 Spacer()
@@ -164,12 +166,17 @@ struct MainView: View {
 
     private var emptyTitle: String {
         if !model.search.isEmpty { return "没有匹配的应用" }
-        return model.section == .running ? "现在很安静" : "把 Windows 应用带过来"
+        if model.section == .running { return "没有正在运行的应用" }
+        return model.configurationReady && model.autoLaunch ? "拖入 EXE 即可运行" : "添加 Windows 应用"
     }
 
     private var emptyDetail: String {
         if !model.search.isEmpty { return "换个关键词试试。" }
-        return model.section == .running ? "启动的应用会显示在这里。" : "拖入 EXE，添加到你的启动栏。\n原文件留在原处，随时一键启动。"
+        if model.section == .running { return "启动的应用会显示在这里。" }
+        if model.configurationReady && model.runtime?.kind == .wine && model.autoLaunch {
+            return "WinLift 会在首次运行这个程序时自动准备 Windows 环境。"
+        }
+        return "也可以点击下方按钮选择 EXE 文件。"
     }
 
     private var dropBar: some View {
@@ -285,6 +292,14 @@ private struct ApplicationCard: View {
                 Button("性能") { model.showPerformance(entry) }
                     .font(.system(size: 11)).buttonStyle(.bordered)
                 if state?.active == true {
+                    if model.canShowSteamWindow(entry) {
+                        Button { model.showSteamWindow(entry) } label: {
+                            Image(systemName: "macwindow").font(.system(size: 10)).padding(3)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("显示 Steam")
+                        .help("显示 Steam")
+                    }
                     Button { model.stop(entry) } label: { Image(systemName: "stop.fill").font(.system(size: 10)).padding(3) }
                         .buttonStyle(.bordered)
                         .help("停止启动进程；部分子进程可能需要在应用中退出")

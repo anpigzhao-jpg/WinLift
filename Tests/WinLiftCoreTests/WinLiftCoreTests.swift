@@ -105,6 +105,44 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertNil(installed.preparation)
     }
 
+    func testSteamWindowRequestUsesInstalledPrefixAndPreservesGameLaunch() throws {
+        let store = LibraryStore(root: temporary.appendingPathComponent("data"))
+        let prefix = store.bottleURL(for: UUID())
+        let exe = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam/Steam.exe")
+        try FileManager.default.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture(architecture: .x86), to: exe)
+        var client = try store.makeEntry(for: exe)
+        let runtime = try fakeRuntime()
+
+        XCTAssertThrowsError(try LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store,
+                                                 showSteamWindow: true))
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+
+        let opening = try LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(opening.arguments, [client.executablePath, "steam://open/library"])
+        XCTAssertEqual(opening.environment["WINEPREFIX"], prefix.resolvingSymlinksInPath().path)
+        XCTAssertNil(opening.preparation)
+
+        var settings = GameSettings()
+        settings.launchArguments = "-silent"
+        client.gameSettings = settings
+        let custom = try LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(custom.arguments, [client.executablePath, "-silent"])
+        let showing = try LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store,
+                                          showSteamWindow: true)
+        XCTAssertEqual(showing.arguments, opening.arguments)
+        XCTAssertEqual(showing.environment["WINEPREFIX"], opening.environment["WINEPREFIX"])
+
+        var game = client
+        game.gameSettings = nil
+        game.steamGame = SteamGame(appID: 12345, installationPath: prefix.path)
+        let playing = try LaunchPlan.make(entry: game, runtime: runtime, bottle: nil, store: store)
+        XCTAssertEqual(playing.arguments, [client.executablePath, "-applaunch", "12345"])
+        XCTAssertThrowsError(try LaunchPlan.make(entry: game, runtime: runtime, bottle: nil, store: store,
+                                                 showSteamWindow: true))
+    }
+
     func testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides() throws {
         let exe = try fixture()
         let entry = try LibraryStore(root: temporary).makeEntry(for: exe)

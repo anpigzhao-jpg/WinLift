@@ -25,6 +25,18 @@
 
 Mach9 routes DX9 through mtld3d, DX10/11 through DXMT, and DX12 through vkd3d-proton and KosmicKrisp. KosmicKrisp also translates Windows Vulkan to Metal. Games must support the selected graphics API. Compatibility varies with the game, anti-cheat, DRM, engine, and macOS version. [Mach9 internals](https://github.com/athei/mach9/blob/v0.4.0/docs/internals.md)
 
+### Install on a Mac
+
+Use the arm64 DMG built with Mach9 on an Apple silicon Mac with macOS 26.4 or later.
+
+1. Open `WinLift-v<version>-macos-arm64.dmg` in Finder.
+2. Drag **WinLift** to **Applications** in the disk image window.
+3. Eject the disk image and open WinLift from Applications. Drop a trusted EXE into the window. WinLift selects bundled Mach9 automatically and prepares the Wine environment on first launch.
+
+If you download a launcher ZIP from GitHub, unzip it, drag `WinLift.app` to Applications, and select an installed Wine engine in Run Settings. [GitHub Releases](https://github.com/anpigzhao-jpg/WinLift/releases)
+
+Locally built disk images use ad hoc app signing by default. For distribution, use Developer ID signing and Apple notarization. [Apple packaging guide](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+
 ### Build from source
 
 Install the macOS Command Line Tools with Swift 5.9 or later. Run the command below, or double-click `Build.command` to build and reveal the result in Finder under `dist/本机版`.
@@ -36,12 +48,12 @@ Install the macOS Command Line Tools with Swift 5.9 or later. Run the command be
 A clean checkout builds the launcher. To bundle Mach9 and the Vulkan pacing layer, download and extract `wine-v0.4.0-macos-arm64.tar.xz` and Vulkan-Headers v1.4.321, then pass the `wine` and `include` directories to the build script. [Mach9 v0.4.0](https://github.com/athei/mach9/releases/tag/v0.4.0) · [Vulkan-Headers v1.4.321](https://github.com/KhronosGroup/Vulkan-Headers/releases/tag/v1.4.321)
 
 ```sh
-./scripts/build-macos.sh --arch arm64 \
+./scripts/build-macos.sh --arch arm64 --dmg \
   --wine-runtime "/path/to/wine" \
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/Vulkan-Headers-1.4.321/include` automatically. Output defaults to `dist`, with an override available through `--output-dir`. Use `--skip-tests` for a local build if XCTest is unavailable. The default build is ad hoc signed for local use. Distribution may require Developer ID signing and notarization.
+The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/Vulkan-Headers-1.4.321/include` automatically. Output defaults to `dist`, with an override available through `--output-dir`. Pass `--dmg` to generate the drag-to-install image alongside the app and ZIP. `Build.command` also generates a DMG. Use `--skip-tests` for a local build if XCTest is unavailable.
 
 ### First run
 
@@ -54,7 +66,7 @@ The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInput
 
 | Location | Contents |
 | --- | --- |
-| `dist/` | Locally built app and ZIP |
+| `dist/` | Locally built app, ZIP, and optional DMG |
 | `Cache/Build`, `Cache/SwiftModules` | Rebuildable compiler caches |
 | `Cache/Rendering/<game>/<engine fingerprint>/` | Per-game, per-backend caches. Standalone installs use `~/Library/Caches/WinLift`. |
 | `~/Library/Application Support/WinLift/` | Launcher library, Wine bottles, game profiles, logs, and benchmark history |
@@ -92,6 +104,18 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 在 Mach9 中，DX9 由 mtld3d 转为 Metal，DX10/11 由 DXMT 转为 Metal，DX12 经 vkd3d-proton 和 KosmicKrisp 呈现，Windows Vulkan 由 KosmicKrisp 转为 Metal。游戏本身需要支持所选 API。兼容性视游戏、反作弊、DRM、引擎和 macOS 版本而定。 [Mach9 引擎文档](https://github.com/athei/mach9/blob/v0.4.0/docs/internals.md)
 
+### 在 Mac 上安装
+
+使用内置 Mach9 的 arm64 DMG 需要 Apple 芯片和 macOS 26.4 或更新版本。
+
+1. 在访达里双击 `WinLift-v<版本>-macos-arm64.dmg`。
+2. 在磁盘映像窗口里，把 **WinLift** 拖到 **应用程序**。
+3. 推出磁盘映像，再到「应用程序」打开 WinLift。把信任的 EXE 拖进窗口，WinLift 会自动使用内置 Mach9，并在第一次运行时准备 Wine 环境。
+
+如果从 GitHub 下载的是启动器 ZIP，解压后也可以把 `WinLift.app` 拖进「应用程序」，然后在「运行设置」选择本机已安装的 Wine。 [GitHub Releases](https://github.com/anpigzhao-jpg/WinLift/releases)
+
+本机构建的 DMG 默认包含临时签名的应用。面向其他电脑发布时，可用 Developer ID 签名并做 Apple 公证。 [Apple 打包指南](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+
 ### 从源码构建
 
 安装 macOS Command Line Tools（Swift 5.9 或更新版本），在项目目录运行以下命令。也可以双击 `Build.command`，在 Finder 中打开 `dist/本机版` 的构建结果。
@@ -103,12 +127,12 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 上面的命令在干净的源码检出中生成启动器。要构建带 Mach9 和 Vulkan 调度模块的版本，从上游下载 `wine-v0.4.0-macos-arm64.tar.xz` 和 Vulkan-Headers v1.4.321，解压后提供 `wine` 目录和头文件的 `include` 目录。 [Mach9 v0.4.0](https://github.com/athei/mach9/releases/tag/v0.4.0) · [Vulkan-Headers v1.4.321](https://github.com/KhronosGroup/Vulkan-Headers/releases/tag/v1.4.321)
 
 ```sh
-./scripts/build-macos.sh --arch arm64 \
+./scripts/build-macos.sh --arch arm64 --dmg \
   --wine-runtime "/path/to/wine" \
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。命令行产物默认放在 `dist`，可用 `--output-dir` 指定位置。仅安装命令行工具、缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。默认产物为本机临时签名，分发给其他用户时需要按发布方式处理 Developer ID 签名和公证。
+脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。命令行产物默认放在 `dist`，可用 `--output-dir` 指定位置。加上 `--dmg`，会同时生成拖拽安装包。双击 `Build.command` 也会生成 DMG。仅安装命令行工具、缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。
 
 ### 第一次使用
 
@@ -121,7 +145,7 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 | 位置 | 内容 |
 | --- | --- |
-| `dist/` | 本机生成的应用与 ZIP |
+| `dist/` | 本机生成的应用、ZIP 与可选 DMG |
 | `Cache/Build`、`Cache/SwiftModules` | 可重建的编译缓存 |
 | `Cache/Rendering/<游戏>/<引擎指纹>/` | 按游戏和后端存放的运行缓存。独立安装时使用 `~/Library/Caches/WinLift`。 |
 | `~/Library/Application Support/WinLift/` | 启动栏、Wine 容器、游戏配置、日志和基准历史 |

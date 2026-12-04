@@ -119,6 +119,28 @@ public final class WineLauncher: @unchecked Sendable {
         _ = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime)
     }
 
+    public func showSteamWindow(entry: AppEntry, runtime: WineRuntime) async throws {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store,
+                                           showSteamWindow: true)
+            var environment = plan.environment
+            if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
+                environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix)
+            }
+
+            // Steam forwards this request to its existing instance. If it
+            // has just quit, the same command opens a fresh client.
+            let request = Process()
+            request.executableURL = runtime.executableURL
+            request.arguments = plan.arguments
+            request.currentDirectoryURL = plan.workingDirectory
+            request.environment = environment
+            request.standardOutput = FileHandle.nullDevice
+            request.standardError = FileHandle.nullDevice
+            try request.run()
+        }.value
+    }
+
     private func gameEnvironment(_ original: [String: String], entry: AppEntry, runtime: WineRuntime,
                                  prefix: URL) throws -> [String: String] {
         var environment = original
@@ -196,6 +218,8 @@ public final class WineLauncher: @unchecked Sendable {
 /// A testable argument array is also the injection boundary: never construct a
 /// shell string from a dropped file path or a CrossOver bottle name.
 struct LaunchPlan {
+    static let steamLibraryURL = "steam://open/library"
+
     struct Preparation { let executable: URL; let arguments: [String] }
     let arguments: [String]
     let workingDirectory: URL
@@ -204,7 +228,7 @@ struct LaunchPlan {
     let preparation: Preparation?
 
     static func make(entry: AppEntry, runtime: WineRuntime, bottle: String?, store: LibraryStore,
-                     availableBottles: [String]? = nil) throws -> LaunchPlan {
+                     availableBottles: [String]? = nil, showSteamWindow: Bool = false) throws -> LaunchPlan {
         guard FileManager.default.isExecutableFile(atPath: runtime.executableURL.path) else {
             throw WinLiftError.runtimeUnavailable("找不到可执行的 Wine 程序，请检查设置。")
         }
@@ -220,6 +244,9 @@ struct LaunchPlan {
         let bin = runtime.executableURL.deletingLastPathComponent().path
         environment["PATH"] = bin + ":" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         let workingDirectory = exe.deletingLastPathComponent()
+        if showSteamWindow && (!entry.isSteamClient || runtime.kind != .wine) {
+            throw WinLiftError.runtimeUnavailable("显示 Steam 窗口需要 WinLift 的 Wine 容器。")
+        }
         if runtime.kind == .crossOver {
             guard entry.steamGame == nil else { throw WinLiftError.runtimeUnavailable("此 Steam 游戏需要 WinLift 的内置 Wine。") }
             guard let bottle = bottle?.trimmingCharacters(in: .whitespacesAndNewlines), !bottle.isEmpty,
@@ -235,6 +262,9 @@ struct LaunchPlan {
         environment.removeValue(forKey: "CX_BOTTLE")
         environment.removeValue(forKey: "CX_BOTTLE_PATH")
         let installedPrefix = store.initializedBottle(containing: exe)
+        if showSteamWindow && installedPrefix == nil {
+            throw WinLiftError.runtimeUnavailable("找不到 Steam 使用的 WinLift Wine 容器。")
+        }
         if entry.steamGame != nil {
             guard installedPrefix != nil, info.architecture == entry.architecture,
                   exe.lastPathComponent.lowercased() == "steam.exe", entry.steamGame?.appID != 0 else {
@@ -251,8 +281,15 @@ struct LaunchPlan {
             FileManager.default.isExecutableFile(atPath: wineboot.path)
                 ? Preparation(executable: wineboot, arguments: ["--init"])
                 : Preparation(executable: runtime.executableURL, arguments: ["wineboot", "--init"]))
-        let steamArguments = entry.steamGame.map { ["-applaunch", String($0.appID)] } ?? []
-        let arguments = [exe.path] + steamArguments + (entry.gameSettings?.arguments ?? [])
+        let userArguments = entry.gameSettings?.arguments ?? []
+        let arguments: [String]
+        if let game = entry.steamGame {
+            arguments = [exe.path, "-applaunch", String(game.appID)] + userArguments
+        } else if showSteamWindow || (entry.isSteamClient && installedPrefix != nil && userArguments.isEmpty) {
+            arguments = [exe.path, Self.steamLibraryURL]
+        } else {
+            arguments = [exe.path] + userArguments
+        }
         return LaunchPlan(arguments: arguments, workingDirectory: workingDirectory,
                           environment: environment, prefix: prefix, preparation: preparation)
     }

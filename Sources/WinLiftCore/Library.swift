@@ -11,6 +11,9 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     public var lowInputLatency: Bool?
     public var gameSettings: GameSettings?
     public var steamGame: SteamGame?
+    public var isSteamClient: Bool {
+        steamGame == nil && URL(fileURLWithPath: executablePath).lastPathComponent.lowercased() == "steam.exe"
+    }
 
     public init(id: UUID = UUID(), name: String, executablePath: String,
                 architecture: PEArchitecture, addedAt: Date = Date(), lastLaunchedAt: Date? = nil) {

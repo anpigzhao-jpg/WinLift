@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="arm64"
 RUN_TESTS=1
+BUILD_DMG=0
 WINE_RUNTIME=""
 VULKAN_HEADERS=""
 OUTPUT_DIR="$ROOT/dist"
@@ -12,9 +13,10 @@ CACHE_DIR="$ROOT/Cache"
 usage() {
   cat <<'EOF'
 Usage: ./scripts/build-macos.sh [--arch arm64|x86_64|native|universal] [--skip-tests] [--wine-runtime DIR]
-                               [--vulkan-headers DIR] [--output-dir DIR]
+                               [--vulkan-headers DIR] [--output-dir DIR] [--dmg]
 
 Builds dist/WinLift.app and dist/WinLift-macos-ARCH.zip on macOS.
+With --dmg, also build a drag-to-Applications disk image.
 Default architecture is arm64 for Apple Silicon. SIGN_IDENTITY may name an
 installed Developer ID certificate; the default is a local ad-hoc signature.
 With --wine-runtime, include an existing Mach9 Wine tree without changing its signature.
@@ -29,6 +31,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { usage >&2; exit 2; }
       ARCH="$2"; shift 2 ;;
     --skip-tests) RUN_TESTS=0; shift ;;
+    --dmg) BUILD_DMG=1; shift ;;
     --wine-runtime)
       [ "$#" -ge 2 ] && [ -x "$2/bin/wine" ] || { usage >&2; exit 2; }
       WINE_RUNTIME="$(cd "$2" && pwd -P)"; shift 2 ;;
@@ -139,6 +142,15 @@ codesign --verify --strict --verbose=2 "$APP"
 ARCHIVE="$OUTPUT_DIR/WinLift-macos-$ARCH.zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$STAGE/archive.zip"
 chmod 644 "$STAGE/archive.zip"
+if [ "$BUILD_DMG" -eq 1 ]; then
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+  if [ -n "$WINE_RUNTIME" ]; then
+    DMG_NAME="WinLift-v$VERSION-macos-$ARCH.dmg"
+  else
+    DMG_NAME="WinLift-v$VERSION-launcher-macos-$ARCH.dmg"
+  fi
+  bash "$ROOT/scripts/package-dmg.sh" "$APP" "$STAGE/$DMG_NAME"
+fi
 if [ -d "$DEST" ]; then check_destination; fi
 if [ -e "$DEST" ]; then mv "$DEST" "$STAGE/previous.app"; fi
 if ! mv "$APP" "$DEST"; then
@@ -148,6 +160,10 @@ if ! mv "$APP" "$DEST"; then
   exit 1
 fi
 mv -f "$STAGE/archive.zip" "$ARCHIVE"
+if [ "$BUILD_DMG" -eq 1 ]; then
+  mv -f "$STAGE/$DMG_NAME" "$OUTPUT_DIR/$DMG_NAME"
+  echo "Installer: $OUTPUT_DIR/$DMG_NAME"
+fi
 echo "Built: $DEST"
 echo "Archive: $ARCHIVE"
 du -sh "$DEST" "$ARCHIVE"

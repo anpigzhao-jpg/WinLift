@@ -4,24 +4,47 @@ import SwiftUI
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    weak var mainWindow: NSWindow?
+    var openMainWindow: (() -> Void)?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        !showMainWindow()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.requestTermination() == false ? .terminateCancel : .terminateNow
+    }
+
+    @discardableResult
+    func showMainWindow() -> Bool {
+        let app = NSApplication.shared
+        if app.isHidden { app.unhide(nil) }
+        if let window = mainWindow, window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else if let openMainWindow {
+            openMainWindow()
+        } else {
+            return false
+        }
+        if #available(macOS 14, *) { app.activate() }
+        else { app.activate(ignoringOtherApps: true) }
+        return true
     }
 }
 
 @main
 @MainActor
 struct WinLiftApp: App {
+    fileprivate static let mainWindowID = "winlift-main"
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup {
-            MainView(model: model)
-                .onAppear { delegate.model = model }
-                .onOpenURL { model.importFiles([$0]) }
-                .frame(minWidth: 860, minHeight: 620)
-                .preferredColorScheme(.dark)
+        WindowGroup(id: Self.mainWindowID) {
+            LauncherWindow(model: model, delegate: delegate)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1000, height: 700)
@@ -30,8 +53,61 @@ struct WinLiftApp: App {
                 Button("添加 EXE…", action: model.chooseFiles).keyboardShortcut("o")
             }
             CommandGroup(replacing: .appSettings) {
-                Button("运行设置…") { model.showSettings = true }.keyboardShortcut(",")
+                Button("运行设置…") {
+                    delegate.showMainWindow()
+                    model.showSettings = true
+                }.keyboardShortcut(",")
             }
+            CommandGroup(after: .windowArrangement) {
+                Button("显示主窗口") { delegate.showMainWindow() }
+                    .keyboardShortcut("1", modifiers: .command)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct LauncherWindow: View {
+    let model: AppModel
+    let delegate: ApplicationDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    init(model: AppModel, delegate: ApplicationDelegate) {
+        self.model = model
+        self.delegate = delegate
+    }
+
+    var body: some View {
+        MainView(model: model)
+            .background(WindowObserver(delegate: delegate))
+            .onAppear {
+                delegate.model = model
+                delegate.openMainWindow = { [openWindow] in openWindow(id: WinLiftApp.mainWindowID) }
+            }
+            .onOpenURL { model.importFiles([$0]) }
+            .frame(minWidth: 860, minHeight: 620)
+            .preferredColorScheme(.dark)
+    }
+}
+
+@MainActor
+private struct WindowObserver: NSViewRepresentable {
+    let delegate: ApplicationDelegate
+
+    func makeNSView(context: Context) -> Attachment {
+        let view = Attachment()
+        view.delegate = delegate
+        return view
+    }
+
+    func updateNSView(_ view: Attachment, context: Context) {}
+
+    final class Attachment: NSView {
+        weak var delegate: ApplicationDelegate?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { delegate?.mainWindow = window }
         }
     }
 }
