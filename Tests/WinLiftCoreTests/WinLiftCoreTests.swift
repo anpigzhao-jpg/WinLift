@@ -55,7 +55,7 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertEqual(try store.load(), [entry])
         XCTAssertEqual(entry.executablePath, exe.path)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.bottleURL(for: entry.id).path))
-        try Data("bad-json".utf8).write(to: store.root.appendingPathComponent("library.json"))
+        try Data("bad-json".utf8).write(to: store.libraryURL)
         XCTAssertThrowsError(try store.load(), "Corrupt state must never silently replace the user's library")
     }
 
@@ -67,7 +67,7 @@ final class WinLiftCoreTests: XCTestCase {
         let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
         XCTAssertEqual(plan.arguments, [exe.path])
         XCTAssertEqual(plan.workingDirectory.path, temporary.path)
-        XCTAssertEqual(plan.environment["WINEPREFIX"], store.bottleURL(for: entry.id).path)
+        XCTAssertEqual(plan.environment["WINEPREFIX"], store.bottleURL(for: entry.id, name: entry.name).path)
         XCTAssertNotNil(plan.preparation)
         let other = try store.makeEntry(for: exe)
         XCTAssertNotEqual(store.bottleURL(for: entry.id), store.bottleURL(for: other.id))
@@ -94,7 +94,7 @@ final class WinLiftCoreTests: XCTestCase {
         let runtime = try fakeRuntime()
 
         let fresh = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
-        XCTAssertEqual(fresh.prefix, store.bottleURL(for: entry.id))
+        XCTAssertEqual(fresh.prefix, store.bottleURL(for: entry.id, name: entry.name))
 
         try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
         try Data().write(to: prefix.appendingPathComponent("system.reg"))
@@ -103,6 +103,32 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertEqual(installed.prefix?.path, prefix.resolvingSymlinksInPath().path)
         XCTAssertEqual(installed.environment["WINEPREFIX"], installed.prefix?.path)
         XCTAssertNil(installed.preparation)
+    }
+
+    func testWorkspaceMigrationPreservesSteamDataAfterMovingMainFolder() throws {
+        let legacy = temporary.appendingPathComponent("Legacy")
+        let id = UUID()
+        let bottle = legacy.appendingPathComponent("Bottles/\(id.uuidString)")
+        let steam = bottle.appendingPathComponent("drive_c/Steam/steam.exe")
+        let install = bottle.appendingPathComponent("drive_c/Steam/steamapps/common/Game")
+        try FileManager.default.createDirectory(at: install, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture(), to: steam)
+        try Data().write(to: bottle.appendingPathComponent("system.reg"))
+        try Data().write(to: bottle.appendingPathComponent(".winlift-ready"))
+        var entry = try LibraryStore(root: legacy).makeEntry(for: steam)
+        entry.steamGame = SteamGame(appID: 42, installationPath: install.path)
+        try JSONEncoder().encode([entry]).write(to: legacy.appendingPathComponent("library.json"))
+
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        try store.prepareWorkspace(migratingFrom: legacy)
+        let moved = temporary.appendingPathComponent("Moved WinLift")
+        try FileManager.default.moveItem(at: store.root, to: moved)
+        let portable = LibraryStore(root: moved)
+        let reopened = try XCTUnwrap(portable.load().first)
+        XCTAssertEqual(reopened.id, entry.id)
+        XCTAssertNotNil(portable.initializedBottle(containing: URL(fileURLWithPath: reopened.executablePath)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(reopened.steamGame?.installationPath)))
+        XCTAssertTrue(reopened.executablePath.hasPrefix(moved.path + "/"))
     }
 
     func testSteamWindowRequestUsesInstalledPrefixAndPreservesGameLaunch() throws {
@@ -141,6 +167,40 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertEqual(playing.arguments, [client.executablePath, "-applaunch", "12345"])
         XCTAssertThrowsError(try LaunchPlan.make(entry: game, runtime: runtime, bottle: nil, store: store,
                                                  showSteamWindow: true))
+    }
+
+    func testFontPackPreservesExistingFontsAndRetriesIncompleteRegistration() throws {
+        let fonts = temporary.appendingPathComponent("pack", isDirectory: true)
+        let prefix = temporary.appendingPathComponent("bottle", isDirectory: true)
+        let windowsFonts = prefix.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
+        let drives = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+        let files = FileManager.default
+        for directory in [fonts, windowsFonts, drives] {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try files.createSymbolicLink(at: drives.appendingPathComponent("c:"),
+                                     withDestinationURL: prefix.appendingPathComponent("drive_c", isDirectory: true))
+        try Data("revision-1".utf8).write(to: fonts.appendingPathComponent("revision"))
+        try Data("font registration".utf8).write(to: fonts.appendingPathComponent("compatibility.inf"))
+        try Data("bundled font".utf8).write(to: fonts.appendingPathComponent("existing.ttf"))
+        try Data("new font".utf8).write(to: fonts.appendingPathComponent("new.otf"))
+        let existing = windowsFonts.appendingPathComponent("existing.ttf")
+        try Data("user font".utf8).write(to: existing)
+
+        let pack = WineFontPack(directory: fonts)
+        XCTAssertThrowsError(try pack.install(in: prefix) { $0.first == "reg.exe" ? 1 : 0 })
+        XCTAssertTrue(try pack.install(in: prefix) { arguments in
+            if arguments.first == "rundll32.exe" {
+                XCTAssertTrue(arguments.last?.hasPrefix(#"C:\windows\Temp\winlift-fonts-"#) == true)
+            }
+            return 0
+        })
+        XCTAssertFalse(try pack.install(in: prefix) { _ in
+            XCTFail("The installed revision should skip Wine setup")
+            return 1
+        })
+        XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
+        XCTAssertEqual(try String(contentsOf: windowsFonts.appendingPathComponent("new.otf"), encoding: .utf8), "new font")
     }
 
     func testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides() throws {
@@ -190,7 +250,7 @@ final class WinLiftCoreTests: XCTestCase {
             _ = try await RuntimeProbe.check(runtime, timeout: 0.2)
             XCTFail("The probe must fail on a nonresponsive engine")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("超时"))
+            XCTAssertTrue(error.localizedDescription.contains(AppLanguage.text("超时", "timed out")))
         }
         XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }

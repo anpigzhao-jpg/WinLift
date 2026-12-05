@@ -2,7 +2,7 @@ import Foundation
 
 public enum CacheCondition: String, Codable, CaseIterable, Sendable {
     case warm, cold
-    public var title: String { self == .warm ? "热缓存" : "冷缓存" }
+    public var title: String { self == .warm ? AppLanguage.text("热缓存", "Warm Cache") : AppLanguage.text("冷缓存", "Cold Cache") }
 }
 
 public struct BenchmarkMetrics: Codable, Equatable, Sendable {
@@ -94,7 +94,7 @@ public extension LibraryStore {
     func liveControlURL(for id: UUID) -> URL { frameChannel(id, suffix: "control") }
 
     private func frameChannel(_ id: UUID, suffix: String) -> URL {
-        root.appendingPathComponent("Performance/Live", isDirectory: true)
+        cacheDirectory.appendingPathComponent("运行时记录", isDirectory: true)
             .appendingPathComponent("\(id.uuidString).\(suffix)")
     }
 
@@ -113,7 +113,7 @@ public extension LibraryStore {
     }
 
     private func benchmarkURL(_ id: UUID) -> URL {
-        root.appendingPathComponent("Benchmarks", isDirectory: true).appendingPathComponent("\(id.uuidString).json")
+        configurationDirectory.appendingPathComponent("基准测试", isDirectory: true).appendingPathComponent("\(id.uuidString).json")
     }
 }
 
@@ -147,7 +147,7 @@ public enum MetalBenchmark {
 
     public static func gamePID(entry: AppEntry, store: LibraryStore, launchedPID: Int32?) throws -> Int32 {
         let executable = URL(fileURLWithPath: entry.executablePath).resolvingSymlinksInPath()
-        let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id)
+        let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
         let install = entry.steamGame.map { URL(fileURLWithPath: $0.installationPath).resolvingSymlinksInPath().pathComponents }
         let output = try run(URL(fileURLWithPath: "/bin/ps"), ["-axww", "-o", "pid=,comm="])
         let lines = String(decoding: output, as: UTF8.self).split(separator: "\n")
@@ -165,11 +165,11 @@ public enum MetalBenchmark {
             }
         }
         if let pid = gamePIDs.first { return pid }
-        throw WinLiftError.runtimeUnavailable("找不到正在运行的游戏进程。请先进入游戏画面。")
+        throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到正在运行的游戏进程。请先进入游戏画面。", "The game process was not found. Enter the game before recording."))
     }
 
     public static func capture(pid: Int32, from start: Date, to end: Date) throws -> BenchmarkMetrics {
-        guard available else { throw WinLiftError.runtimeUnavailable("当前系统没有 metalperftrace。") }
+        guard available else { throw WinLiftError.runtimeUnavailable(AppLanguage.text("当前系统没有 metalperftrace。", "This system does not provide metalperftrace.")) }
         try Task.checkCancellation()
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("WinLiftTrace-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -188,7 +188,7 @@ public enum MetalBenchmark {
             }
         }
         guard let best, best.frameCount >= 30, best.fps > 0 else {
-            throw WinLiftError.runtimeUnavailable("这段时间没有足够的 Metal 帧。请保持游戏画面活动后重录。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("这段时间没有足够的 Metal 帧。请保持游戏画面活动后重录。", "Too few Metal frames were captured. Keep the game active and record again."))
         }
         return best
     }
@@ -243,7 +243,7 @@ public enum MetalBenchmark {
         let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw WinLiftError.runtimeUnavailable("\(executable.lastPathComponent) 采集失败（\(process.terminationStatus)）。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("\(executable.lastPathComponent) 采集失败（\(process.terminationStatus)）。", "\(executable.lastPathComponent) capture failed with exit code \(process.terminationStatus)."))
         }
         return bytes
     }

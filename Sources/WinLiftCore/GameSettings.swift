@@ -5,12 +5,12 @@ public enum GraphicsBackend: String, Codable, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .automatic: "游戏默认"
+        case .automatic: AppLanguage.text("游戏默认", "Game Default")
         case .direct3D9: "DX9 / mtld3d"
         case .direct3D11: "DX11 / DXMT"
-        case .direct3D12: "启用 DX12"
+        case .direct3D12: AppLanguage.text("启用 DX12", "Enable DX12")
         case .vulkan: "Vulkan / KosmicKrisp"
-        case .wineD3D: "WineD3D 兼容"
+        case .wineD3D: AppLanguage.text("WineD3D 兼容", "WineD3D Compatibility")
         }
     }
 }
@@ -20,9 +20,9 @@ public enum MouseInput: String, Codable, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .automatic: "引擎默认"
-        case .gameController: "GameController 原始位移"
-        case .cursor: "macOS 光标位移"
+        case .automatic: AppLanguage.text("引擎默认", "Engine Default")
+        case .gameController: AppLanguage.text("GameController 原始位移", "GameController Raw Movement")
+        case .cursor: AppLanguage.text("macOS 光标位移", "macOS Pointer Movement")
         }
     }
 }
@@ -32,9 +32,9 @@ public enum FrameQueue: String, Codable, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .automatic: "跟随低延迟模式"
-        case .engineDefault: "引擎默认"
-        case .two: "最多 2 帧"
+        case .automatic: AppLanguage.text("跟随低延迟模式", "Follow Low-Latency Mode")
+        case .engineDefault: AppLanguage.text("引擎默认", "Engine Default")
+        case .two: AppLanguage.text("最多 2 帧", "Up to 2 Frames")
         }
     }
 }
@@ -75,7 +75,7 @@ public struct PerformanceConfiguration: Codable, Equatable, Sendable {
 
 enum GameRules {
     static func file(for prefix: URL, store: LibraryStore) -> URL {
-        store.root.appendingPathComponent("EngineRules", isDirectory: true)
+        store.configurationDirectory.appendingPathComponent("引擎规则", isDirectory: true)
             .appendingPathComponent(prefix.lastPathComponent + ".rules")
     }
 
@@ -120,7 +120,7 @@ enum GameRules {
         }
         if settings.metalHUD { switches.append("metal_hud=true") }
 
-        var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, fex: settings.fexDiskCache)
+        var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
         if (name.lowercased() != "steam.exe" || entry.steamGame != nil),
            (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
             options["WINLIFT_FRAME_RAW_PATH"] = store.frameCaptureURL(for: entry.id).path
@@ -139,7 +139,7 @@ enum GameRules {
         if settings.backendDiagnostics {
             options["VKD3D_DEBUG"] = "info"
             options["DXMT_LOG_LEVEL"] = "info"
-            let diagnostics = WorkspacePaths.renderingCache(for: entry, runtime: runtime)
+            let diagnostics = WorkspacePaths.renderingCache(for: entry, runtime: runtime, root: store.root)
                 .appendingPathComponent("Backend", isDirectory: true)
             if (try? FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: true)) != nil {
                 options["DXMT_LOG_PATH"] = diagnostics.path
@@ -161,8 +161,8 @@ enum GameRules {
         return lines
     }
 
-    static func cacheSettings(entry: AppEntry, runtime: WineRuntime, prefix: URL, fex: Bool) -> [String: String] {
-        let root = WorkspacePaths.renderingCache(for: entry, runtime: runtime)
+    static func cacheSettings(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore, fex: Bool) -> [String: String] {
+        let root = WorkspacePaths.renderingCache(for: entry, runtime: runtime, root: store.root)
         let files = FileManager.default
         func folder(_ name: String) -> URL? {
             let path = root.appendingPathComponent(name, isDirectory: true)

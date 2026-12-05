@@ -5,8 +5,8 @@ public enum PEArchitecture: String, Codable, Sendable, CaseIterable {
 
     public var displayName: String {
         switch self {
-        case .x86: return "32 位 · x86"
-        case .x64: return "64 位 · x64"
+        case .x86: return AppLanguage.text("32 位 · x86", "32-bit · x86")
+        case .x64: return AppLanguage.text("64 位 · x64", "64-bit · x64")
         case .arm64: return "Windows ARM64"
         }
     }
@@ -29,14 +29,14 @@ public enum WinLiftError: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidExecutable(let detail): return "无法导入此文件：\(detail)"
-        case .missingFile(let path): return "文件已移动或无法访问：\(path)"
-        case .runtimeUnavailable(let detail): return "运行引擎不可用：\(detail)"
-        case .bottleRequired: return "请先在 CrossOver 中创建容器，并在设置中选择已有容器。"
-        case .unsupportedARMExecutable: return "当前 Wine/CrossOver 路线支持 Windows x86/x64 程序；此文件是 Windows ARM64 程序，需要其他运行方案。"
-        case .alreadyRunning: return "此程序的启动进程仍在运行。"
-        case .cancelled: return "启动已取消。"
-        case .processFailed(let stage, let code): return "\(stage)失败（退出码 \(code)），请查看日志。"
+        case .invalidExecutable(let detail): return AppLanguage.text("无法导入此文件：\(detail)", "Could not import this file. \(detail)")
+        case .missingFile(let path): return AppLanguage.text("文件已移动或无法访问：\(path)", "The file has moved or is inaccessible (\(path)).")
+        case .runtimeUnavailable(let detail): return AppLanguage.text("运行引擎不可用：\(detail)", "The runtime engine is unavailable. \(detail)")
+        case .bottleRequired: return AppLanguage.text("请先在 CrossOver 中创建容器，并在设置中选择已有容器。", "Create a bottle in CrossOver and select it in Run Settings.")
+        case .unsupportedARMExecutable: return AppLanguage.text("当前 Wine/CrossOver 路线支持 Windows x86/x64 程序；此文件是 Windows ARM64 程序，需要其他运行方案。", "This Windows ARM64 program requires a different runtime. The current engine supports Windows x86 and x64 programs.")
+        case .alreadyRunning: return AppLanguage.text("此程序的启动进程仍在运行。", "The launch process for this app is still running.")
+        case .cancelled: return AppLanguage.text("启动已取消。", "Launch canceled.")
+        case .processFailed(let stage, let code): return AppLanguage.text("\(stage)失败（退出码 \(code)），请查看日志。", "\(stage) failed with exit code \(code). Check the logs.")
         }
     }
 }
@@ -50,7 +50,7 @@ public enum PEInspector {
         guard url.isFileURL, fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { throw WinLiftError.missingFile(url.path) }
         guard url.pathExtension.lowercased() == "exe" else {
-            throw WinLiftError.invalidExecutable("请选择 Windows .exe 文件。")
+            throw WinLiftError.invalidExecutable(AppLanguage.text("请选择 Windows .exe 文件。", "Choose a Windows .exe file."))
         }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -58,30 +58,30 @@ public enum PEInspector {
         try handle.seek(toOffset: 0)
         let dos = try handle.read(upToCount: 64) ?? Data()
         guard dos.count == 64, dos[0] == 0x4d, dos[1] == 0x5a else {
-            throw WinLiftError.invalidExecutable("缺少 Windows DOS 文件头。")
+            throw WinLiftError.invalidExecutable(AppLanguage.text("缺少 Windows DOS 文件头。", "The Windows DOS header is missing."))
         }
         let offset = UInt64(little32(dos, 60))
         guard offset >= 64, size >= 26, offset <= size - 26 else {
-            throw WinLiftError.invalidExecutable("PE 文件头位置无效。")
+            throw WinLiftError.invalidExecutable(AppLanguage.text("PE 文件头位置无效。", "The PE header offset is invalid."))
         }
         try handle.seek(toOffset: offset)
         let header = try handle.read(upToCount: 26) ?? Data()
         guard header.count == 26, Array(header[0..<4]) == [0x50, 0x45, 0, 0] else {
-            throw WinLiftError.invalidExecutable("缺少有效的 PE 文件头。")
+            throw WinLiftError.invalidExecutable(AppLanguage.text("缺少有效的 PE 文件头。", "The executable has no valid PE header."))
         }
         let architecture: PEArchitecture
         switch little16(header, 4) {
         case 0x014c: architecture = .x86
         case 0x8664: architecture = .x64
         case 0xaa64: architecture = .arm64
-        default: throw WinLiftError.invalidExecutable("暂不支持此 Windows 处理器架构。")
+        default: throw WinLiftError.invalidExecutable(AppLanguage.text("暂不支持此 Windows 处理器架构。", "This Windows processor architecture is unsupported."))
         }
         let optionalSize = UInt64(little16(header, 20))
         let expectedMinimum: UInt64 = architecture == .x86 ? 96 : 112
         guard optionalSize >= expectedMinimum, offset + 24 + optionalSize <= size,
               little16(header, 24) == (architecture == .x86 ? 0x010b : 0x020b),
               little16(header, 22) & 0x0002 != 0 else {
-            throw WinLiftError.invalidExecutable("PE 可执行文件头不完整或类型不匹配。")
+            throw WinLiftError.invalidExecutable(AppLanguage.text("PE 可执行文件头不完整或类型不匹配。", "The PE executable header is incomplete or has the wrong type."))
         }
         return ExecutableInfo(architecture: architecture, isDLL: little16(header, 22) & 0x2000 != 0)
     }

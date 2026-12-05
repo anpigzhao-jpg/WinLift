@@ -4,8 +4,15 @@ import Foundation
 import WinLiftCore
 
 enum LibrarySection: String, CaseIterable, Identifiable {
-    case all = "应用库", running = "运行中", diagnostics = "诊断"
+    case all, running, diagnostics
     var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: AppLanguage.text("应用库", "App Library")
+        case .running: AppLanguage.text("运行中", "Running")
+        case .diagnostics: AppLanguage.text("诊断", "Diagnostics")
+        }
+    }
     var symbol: String {
         switch self {
         case .all: return "square.grid.2x2"
@@ -18,20 +25,64 @@ enum LibrarySection: String, CaseIterable, Identifiable {
 enum GraphicsTarget: String, CaseIterable, Identifiable {
     case directX12 = "DirectX 12", directX11 = "DirectX 11", vulkan = "Vulkan", general = "普通应用"
     var id: String { rawValue }
+    var title: String { self == .general ? AppLanguage.text("普通应用", "General Apps") : rawValue }
     var recommendation: String {
         switch self {
-        case .directX12: return "内置 Wine 使用 vkd3d-proton。具体游戏的兼容性取决于它使用的特性。"
-        case .directX11: return "内置 Wine 使用 DXMT。"
-        case .vulkan: return "内置 Wine 通过 KosmicKrisp 将 Vulkan 转为 Metal。"
-        case .general: return "轻量 Windows 工具可先尝试 Wine；缺失的运行库需要在对应环境中安装。"
+        case .directX12: return AppLanguage.text("内置 Wine 使用 vkd3d-proton。具体游戏的兼容性取决于它使用的特性。", "Bundled Wine uses vkd3d-proton. Compatibility depends on the features each game uses.")
+        case .directX11: return AppLanguage.text("内置 Wine 使用 DXMT。", "Bundled Wine uses DXMT.")
+        case .vulkan: return AppLanguage.text("内置 Wine 通过 KosmicKrisp 将 Vulkan 转为 Metal。", "Bundled Wine uses KosmicKrisp to translate Vulkan to Metal.")
+        case .general: return AppLanguage.text("轻量 Windows 工具可先尝试 Wine；缺失的运行库需要在对应环境中安装。", "Try Wine for lightweight Windows utilities. Install any required libraries in the app's environment.")
         }
     }
 }
 
-struct AppRunState {
-    var label: String
-    var active: Bool
-    var failed: Bool = false
+enum AppRunState {
+    case preparing, initializing, running, handedToSteam, finished, stopping, stopped, launchFailed
+    case exited(Int32)
+
+    var active: Bool {
+        switch self {
+        case .preparing, .initializing, .running, .stopping: true
+        default: false
+        }
+    }
+
+    var failed: Bool {
+        switch self {
+        case .launchFailed, .exited: true
+        default: false
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .preparing: AppLanguage.text("准备中", "Preparing")
+        case .initializing: AppLanguage.text("初始化环境", "Initializing")
+        case .running: AppLanguage.text("运行中", "Running")
+        case .handedToSteam: AppLanguage.text("已交给 Steam", "Handed off to Steam")
+        case .finished: AppLanguage.text("已结束", "Finished")
+        case .stopping: AppLanguage.text("正在停止", "Stopping")
+        case .stopped: AppLanguage.text("已停止启动进程", "Launch stopped")
+        case .launchFailed: AppLanguage.text("启动失败", "Launch failed")
+        case .exited(let code): AppLanguage.text("退出码 \(code)", "Exit code \(code)")
+        }
+    }
+}
+
+private enum BenchmarkStatus {
+    case idle, countdown, recording(Int), calculating, saved, canceled, failed(String)
+
+    var message: String {
+        switch self {
+        case .idle: ""
+        case .countdown: AppLanguage.text("3 秒后开始，请切回游戏", "Return to the game. Recording starts in 3 seconds.")
+        case .recording(let seconds): AppLanguage.text("正在录制 \(seconds) 秒", "Recording for \(seconds) seconds")
+        case .calculating: AppLanguage.text("正在计算结果", "Calculating Results")
+        case .saved: AppLanguage.text("本轮基准已保存", "Benchmark Saved")
+        case .canceled: AppLanguage.text("录制已取消", "Recording Canceled")
+        case .failed(let message): message
+        }
+    }
 }
 
 @MainActor
@@ -46,34 +97,44 @@ final class AppModel: ObservableObject {
     @Published var logs: [String] = []
     @Published var showSettings = false
     @Published var errorMessage: String?
-    @Published var engineVersion = "尚未检测"
+    @Published private var detectedEngineVersion: String?
     @Published var probing = false
     @Published var importing = false
     @Published var pendingLaunchIDs: Set<UUID> = []
     @Published var shownPerformanceID: UUID?
     @Published private(set) var benchmarkHistory: [UUID: [BenchmarkRun]] = [:]
     @Published private(set) var benchmarkID: UUID?
-    @Published private(set) var benchmarkMessage = ""
+    @Published private var benchmarkStatus = BenchmarkStatus.idle
+    var benchmarkMessage: String { benchmarkStatus.message }
+
+    @Published var language: AppLanguage {
+        didSet {
+            AppLanguage.select(language)
+            persistSettings()
+            runtimes = RuntimeDiscovery.discover(customPath: customPath.isEmpty ? nil : customPath)
+            logClock.locale = language.locale
+        }
+    }
 
     @Published var runtimeID: String {
-        didSet { defaults.set(runtimeID, forKey: "runtimeID"); engineVersion = "尚未检测" }
+        didSet { persistSettings(); detectedEngineVersion = nil }
     }
     @Published var customPath: String {
-        didSet { defaults.set(customPath, forKey: "customPath") }
+        didSet { persistSettings() }
     }
     @Published var bottle: String {
-        didSet { defaults.set(bottle, forKey: "bottle") }
+        didSet { persistSettings() }
     }
     @Published var autoLaunch: Bool {
-        didSet { defaults.set(autoLaunch, forKey: "autoLaunch") }
+        didSet { persistSettings() }
     }
     @Published var graphicsTarget: GraphicsTarget {
-        didSet { defaults.set(graphicsTarget.rawValue, forKey: "graphicsTarget") }
+        didSet { persistSettings() }
     }
 
-    private let defaults: UserDefaults
-    private let store: LibraryStore
+    let store: LibraryStore
     private let launcher: WineLauncher
+    private var workspaceReady = false
     private var outputBuffer: OutputBuffer!
     private var processIDs: [UUID: Int32] = [:]
     private var launchProfiles: [UUID: (PerformanceConfiguration, String)] = [:]
@@ -82,27 +143,44 @@ final class AppModel: ObservableObject {
     private var runningSteamRuntime: [UUID: WineRuntime] = [:]
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = AppLanguage.current.locale
         formatter.timeStyle = .medium
         return formatter
     }()
 
     init() {
-        let defaults = UserDefaults.standard
-        self.defaults = defaults
-        store = LibraryStore()
-        launcher = WineLauncher()
-        runtimeID = defaults.string(forKey: "runtimeID") ?? ""
-        customPath = defaults.string(forKey: "customPath") ?? ""
-        bottle = defaults.string(forKey: "bottle") ?? ""
-        autoLaunch = defaults.object(forKey: "autoLaunch") as? Bool ?? true
-        graphicsTarget = GraphicsTarget(rawValue: defaults.string(forKey: "graphicsTarget") ?? "") ?? .directX12
-        do { entries = try store.load() }
-        catch { errorMessage = "读取应用库失败：\(error.localizedDescription)" }
+        let library = LibraryStore()
+        store = library
+        launcher = WineLauncher(root: library.root)
+        var settings = WorkspaceSettings()
+        var savedEntries: [AppEntry] = []
+        var workspaceError: Error?
+        do {
+            try library.prepareWorkspace()
+            settings = try library.loadSettings()
+            savedEntries = try library.load()
+        } catch { workspaceError = error }
+        let initialLanguage = settings.language ?? AppLanguage.current
+        language = initialLanguage
+        AppLanguage.select(initialLanguage)
+        runtimeID = settings.runtimeID
+        customPath = settings.customPath
+        bottle = settings.bottle
+        autoLaunch = settings.autoLaunch
+        graphicsTarget = GraphicsTarget(rawValue: settings.graphicsTarget) ?? .directX12
+        entries = savedEntries
+        workspaceReady = workspaceError == nil
+        if let workspaceError {
+            errorMessage = AppLanguage.text("无法准备 WinLift 主文件夹：\(workspaceError.localizedDescription)",
+                                            "Could not prepare the WinLift folder: \(workspaceError.localizedDescription)")
+        }
         refreshRuntimes()
+        persistSettings()
         outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output) }
     }
 
     var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
+    var engineVersion: String { detectedEngineVersion ?? AppLanguage.text("尚未检测", "Version unchecked") }
     var runningCount: Int { states.values.filter(\.active).count }
     var configurationReady: Bool { runtime != nil && (runtime?.kind != .crossOver || !bottle.isEmpty) }
     var adaptiveAvailable: Bool { runtime.flatMap { RuntimeDiscovery.adaptiveLayer(for: $0) } != nil }
@@ -125,19 +203,29 @@ final class AppModel: ObservableObject {
         if !bottle.isEmpty && !bottles.contains(bottle) { bottle = "" }
     }
 
-    func chooseFiles() {
+    func chooseFiles() { chooseFiles(includingFolder: false) }
+
+    func chooseGameFolder() { chooseFiles(includingFolder: true) }
+
+    private func chooseFiles(includingFolder: Bool) {
         let panel = NSOpenPanel()
-        panel.title = "添加 Windows 应用"
-        panel.message = "选择 EXE 文件；请保留同目录中的 DLL 和其他资源。"
+        panel.title = AppLanguage.text("添加 Windows 应用", "Add a Windows App")
+        panel.message = includingFolder
+            ? AppLanguage.text("选择游戏的主 EXE。它所在的整个文件夹会复制到 WinLift 的下载目录。",
+                               "Choose the main EXE. WinLift copies its entire folder into Downloads.")
+            : AppLanguage.text("选择安装器或独立的 EXE。带 DLL 和资源的游戏请使用「添加游戏文件夹」。",
+                               "Choose an installer or standalone EXE. Use Add Game Folder for games with DLLs and assets.")
+        panel.prompt = AppLanguage.text("添加", "Add")
         panel.allowedFileTypes = ["exe"]
-        panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK { importFiles(panel.urls) }
+        panel.allowsMultipleSelection = !includingFolder
+        if panel.runModal() == .OK { importFiles(panel.urls, includingFolder: includingFolder) }
     }
 
     func chooseRuntime() {
         let panel = NSOpenPanel()
-        panel.title = "选择 Wine 可执行文件"
-        panel.message = "选择可信运行引擎中的 wine 或 wine64 文件。"
+        panel.title = AppLanguage.text("选择 Wine 可执行文件", "Select a Wine Executable")
+        panel.message = AppLanguage.text("选择可信运行引擎中的 wine 或 wine64 文件。", "Choose wine or wine64 from a trusted runtime installation.")
+        panel.prompt = AppLanguage.text("选择", "Select")
         panel.showsHiddenFiles = true
         if panel.runModal() == .OK, let url = panel.url {
             customPath = url.path
@@ -148,14 +236,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func importFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+    func importFiles(_ urls: [URL], includingFolder: Bool = false) {
+        guard workspaceReady, !importing, !urls.isEmpty else { return }
         importing = true
+        let library = store
         Task {
             var failures: [String] = []
             for url in urls {
                 let result = await Task.detached(priority: .userInitiated) {
-                    Result { try LibraryStore().makeEntry(for: url) }
+                    Result { try library.importExecutable(url, includingFolder: includingFolder) }
                 }.value
                 switch result {
                 case .success(let entry):
@@ -189,27 +278,27 @@ final class AppModel: ObservableObject {
                 added += 1
             }
             if added > 0 { save() }
-            appendLog("Steam · 找到 \(discovered.count) 款已安装游戏，新增 \(added) 款")
-            if discovered.isEmpty { errorMessage = "未找到 WinLift 的 Steam 容器中已安装的游戏。请先在 Steam 中完成安装。" }
+            appendLog(AppLanguage.text("Steam · 找到 \(discovered.count) 款已安装游戏，新增 \(added) 款", "Steam · Installed games found \(discovered.count) · Added \(added)"))
+            if discovered.isEmpty { errorMessage = AppLanguage.text("未找到 WinLift 的 Steam 容器中已安装的游戏。请先在 Steam 中完成安装。", "Install a game in WinLift's Steam bottle before importing it.") }
         }
     }
 
     func launch(_ entry: AppEntry) {
-        guard states[entry.id]?.active != true else { return }
+        guard workspaceReady, states[entry.id]?.active != true else { return }
         guard let runtime, configurationReady else {
             pendingLaunchIDs.insert(entry.id)
             showSettings = true
             return
         }
         if entry.steamGame != nil && !RuntimeDiscovery.isBundledWine(runtime) {
-            errorMessage = "请在运行设置选择内置 Wine，然后启动 Steam 游戏。"
+            errorMessage = AppLanguage.text("请在运行设置选择内置 Wine，然后启动 Steam 游戏。", "Select bundled Wine in Run Settings to launch Steam games.")
             return
         }
         pendingLaunchIDs.remove(entry.id)
         performance.removeValue(forKey: entry.id)
         processIDs.removeValue(forKey: entry.id)
-        states[entry.id] = AppRunState(label: "准备中", active: true)
-        appendLog("\(entry.name) · 使用 \(runtime.name)\(runtime.kind == .crossOver ? " / " + bottle : "")")
+        states[entry.id] = .preparing
+        appendLog(AppLanguage.text("\(entry.name) · 使用 \(runtime.name)\(runtime.kind == .crossOver ? " / " + bottle : "")", "\(entry.name) · Using \(runtime.name)\(runtime.kind == .crossOver ? " / " + bottle : "")"))
         do {
             let buffer = outputBuffer!
             if entry.steamGame != nil, steamMonitors[entry.id] == nil, adaptiveAvailable,
@@ -241,7 +330,7 @@ final class AppModel: ObservableObject {
             }
             if entry.isSteamClient { runningSteamRuntime[entry.id] = runtime }
         } catch {
-            states[entry.id] = AppRunState(label: "启动失败", active: false, failed: true)
+            states[entry.id] = .launchFailed
             errorMessage = error.localizedDescription
             appendLog("\(entry.name) · \(error.localizedDescription)")
         }
@@ -257,37 +346,36 @@ final class AppModel: ObservableObject {
     private func handle(_ event: LaunchEvent, entry: AppEntry) {
         switch event {
         case .preparing:
-            states[entry.id] = AppRunState(label: "初始化环境", active: true)
+            states[entry.id] = .initializing
         case .running:
-            states[entry.id] = entry.steamGame == nil ? AppRunState(label: "运行中", active: true)
-                : AppRunState(label: "已交给 Steam", active: false)
+            states[entry.id] = entry.steamGame == nil ? .running : .handedToSteam
             if let index = entries.firstIndex(where: { $0.id == entry.id }) {
                 entries[index].lastLaunchedAt = Date()
                 save()
             }
-            appendLog("\(entry.name) · 已启动进程")
+            appendLog(AppLanguage.text("\(entry.name) · 已启动进程", "\(entry.name) · Process started"))
         case .output(let output): appendLog("\(entry.name) · \(output)")
         case .finished(let code):
             runningSteamRuntime.removeValue(forKey: entry.id)
-            let success = entry.steamGame == nil ? "已结束" : "已交给 Steam"
-            states[entry.id] = AppRunState(label: code == 0 ? success : "退出码 \(code)", active: false, failed: code != 0)
+            let success: AppRunState = entry.steamGame == nil ? .finished : .handedToSteam
+            states[entry.id] = code == 0 ? success : .exited(code)
             if code != 0 { steamMonitors[entry.id]?.stop() }
-            appendLog("\(entry.name) · 进程结束（\(code)）")
+            appendLog(AppLanguage.text("\(entry.name) · 进程结束（\(code)）", "\(entry.name) · Process exited (\(code))"))
         case .stopped:
             runningSteamRuntime.removeValue(forKey: entry.id)
-            states[entry.id] = AppRunState(label: "已停止启动进程", active: false)
-            appendLog("\(entry.name) · 已停止启动进程；请确认程序窗口已退出")
+            states[entry.id] = .stopped
+            appendLog(AppLanguage.text("\(entry.name) · 已停止启动进程；请确认程序窗口已退出", "\(entry.name) · Launch process stopped. Check whether the app window is still open."))
         case .failed(let message):
             runningSteamRuntime.removeValue(forKey: entry.id)
             steamMonitors[entry.id]?.stop()
-            states[entry.id] = AppRunState(label: "启动失败", active: false, failed: true)
+            states[entry.id] = .launchFailed
             appendLog("\(entry.name) · \(message)")
             errorMessage = message
         }
     }
 
     func stop(_ entry: AppEntry) {
-        states[entry.id] = AppRunState(label: "正在停止", active: true)
+        states[entry.id] = .stopping
         launcher.stop(entryID: entry.id)
         steamMonitors[entry.id]?.stop()
     }
@@ -302,10 +390,10 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await launcher.showSteamWindow(entry: entry, runtime: runtime)
-                appendLog("\(entry.name) · 已发送显示窗口的请求")
+                appendLog(AppLanguage.text("\(entry.name) · 已发送显示窗口的请求", "\(entry.name) · Requested that the Steam window open"))
             } catch {
-                appendLog("\(entry.name) · 显示窗口失败：\(error.localizedDescription)")
-                errorMessage = "显示 Steam 窗口失败：\(error.localizedDescription)"
+                appendLog(AppLanguage.text("\(entry.name) · 显示窗口失败：\(error.localizedDescription)", "\(entry.name) · Could not open the window (\(error.localizedDescription))"))
+                errorMessage = AppLanguage.text("显示 Steam 窗口失败：\(error.localizedDescription)", "Could not open the Steam window (\(error.localizedDescription)).")
             }
         }
     }
@@ -330,7 +418,7 @@ final class AppModel: ObservableObject {
         do {
             benchmarkHistory[entry.id] = try store.benchmarkRuns(for: entry.id)
             shownPerformanceID = entry.id
-        } catch { errorMessage = "读取基准记录失败：\(error.localizedDescription)" }
+        } catch { errorMessage = AppLanguage.text("读取基准记录失败：\(error.localizedDescription)", "Could not load benchmark history (\(error.localizedDescription)).") }
     }
 
     func updatePerformance(_ entry: AppEntry, settings: GameSettings, lowLatency: Bool, adaptive: Bool) {
@@ -344,14 +432,14 @@ final class AppModel: ObservableObject {
     func benchmark(_ entry: AppEntry, scene: String, condition: CacheCondition, seconds: Int, input: Double?) {
         guard benchmarkTask == nil else { return }
         guard let (configuration, engine) = launchProfiles[entry.id] else {
-            errorMessage = "请先用 WinLift 启动这个游戏，再开始记录基准。"
+            errorMessage = AppLanguage.text("请先用 WinLift 启动这个游戏，再开始记录基准。", "Launch this game through WinLift before recording a benchmark.")
             return
         }
         let pid = entry.steamGame == nil ? processIDs[entry.id] : nil
         let store = self.store
         let raw = store.frameCaptureURL(for: entry.id)
         benchmarkID = entry.id
-        benchmarkMessage = "3 秒后开始，请切回游戏"
+        benchmarkStatus = .countdown
         benchmarkTask = Task {
             defer { benchmarkTask = nil; benchmarkID = nil }
             do {
@@ -362,10 +450,10 @@ final class AppModel: ObservableObject {
                 try VulkanFrameCapture.start(at: raw)
                 defer { try? FileManager.default.removeItem(at: raw) }
                 let start = Date()
-                benchmarkMessage = "正在录制 \(seconds) 秒"
+                benchmarkStatus = .recording(seconds)
                 try await Task.sleep(for: .seconds(seconds))
                 let end = Date()
-                benchmarkMessage = "正在计算结果"
+                benchmarkStatus = .calculating
                 // The system publishes completed timing intervals asynchronously.
                 try await Task.sleep(for: .seconds(2))
                 let metrics = try await Task.detached(priority: .utility) {
@@ -377,12 +465,12 @@ final class AppModel: ObservableObject {
                 let run = BenchmarkRun(scene: scene, condition: condition, engine: engine, configuration: configuration,
                                        duration: seconds, inputMilliseconds: input, metrics: metrics)
                 benchmarkHistory[entry.id] = try store.appendBenchmark(run, for: entry.id)
-                benchmarkMessage = "本轮基准已保存"
+                benchmarkStatus = .saved
             } catch is CancellationError {
-                benchmarkMessage = "录制已取消"
+                benchmarkStatus = .canceled
             } catch {
-                benchmarkMessage = error.localizedDescription
-                appendLog("\(entry.name) · 基准采集失败：\(error.localizedDescription)")
+                benchmarkStatus = .failed(error.localizedDescription)
+                appendLog(AppLanguage.text("\(entry.name) · 基准采集失败：\(error.localizedDescription)", "\(entry.name) · Benchmark recording failed (\(error.localizedDescription))"))
             }
         }
     }
@@ -407,9 +495,9 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 let version = try await RuntimeProbe.check(runtime)
-                if runtimeID == runtime.id { engineVersion = version }
+                if runtimeID == runtime.id { detectedEngineVersion = version }
             } catch {
-                if runtimeID == runtime.id { engineVersion = error.localizedDescription }
+                if runtimeID == runtime.id { detectedEngineVersion = error.localizedDescription }
             }
             probing = false
         }
@@ -433,20 +521,26 @@ final class AppModel: ObservableObject {
     func openFolder(_ url: URL) {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            if !NSWorkspace.shared.open(url) { errorMessage = "Finder 无法打开该文件夹。" }
+            if !NSWorkspace.shared.open(url) { errorMessage = AppLanguage.text("Finder 无法打开该文件夹。", "Finder could not open the folder.") }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    func openGameData(_ entry: AppEntry) {
+        let executable = URL(fileURLWithPath: entry.executablePath)
+        let bottle = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
+        openFolder(bottle)
+    }
+
     func requestTermination() -> Bool {
         guard runningCount > 0 else { return true }
         let alert = NSAlert()
-        alert.messageText = "退出轻启？"
-        alert.informativeText = "仍有 \(runningCount) 个启动进程。直接退出后，Windows 程序可能继续运行；停止启动进程也不保证关闭所有窗口，请先保存文件。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "直接退出")
-        alert.addButton(withTitle: "停止启动进程并退出")
+        alert.messageText = AppLanguage.text("退出轻启？", "Quit WinLift?")
+        alert.informativeText = AppLanguage.text("仍有 \(runningCount) 个启动进程。直接退出后，Windows 程序可能继续运行；停止启动进程也不保证关闭所有窗口，请先保存文件。", "Launch processes still running: \(runningCount). Save your work in Windows apps before quitting WinLift. Some apps may stay open.")
+        alert.addButton(withTitle: AppLanguage.text("取消", "Cancel"))
+        alert.addButton(withTitle: AppLanguage.text("直接退出", "Quit"))
+        alert.addButton(withTitle: AppLanguage.text("停止启动进程并退出", "Stop Launch Processes and Quit"))
         switch alert.runModal() {
         case .alertSecondButtonReturn: return true
         case .alertThirdButtonReturn: launcher.stopAll(); return true
@@ -456,14 +550,27 @@ final class AppModel: ObservableObject {
 
     private func save() {
         do { try store.save(entries) }
-        catch { errorMessage = "保存应用库失败：\(error.localizedDescription)" }
+        catch { errorMessage = AppLanguage.text("保存应用库失败：\(error.localizedDescription)", "Could not save the app library (\(error.localizedDescription)).") }
+    }
+
+    private func persistSettings() {
+        guard workspaceReady else { return }
+        var settings = WorkspaceSettings()
+        settings.language = language
+        settings.runtimeID = runtimeID
+        settings.customPath = customPath
+        settings.bottle = bottle
+        settings.autoLaunch = autoLaunch
+        settings.graphicsTarget = graphicsTarget.rawValue
+        do { try store.saveSettings(settings) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     private func saveSettings(for entry: AppEntry) {
         do {
             try store.save(entries)
             if let runtime { try launcher.refreshSteamRules(for: entry, runtime: runtime) }
-        } catch { errorMessage = "保存游戏设置失败：\(error.localizedDescription)" }
+        } catch { errorMessage = AppLanguage.text("保存游戏设置失败：\(error.localizedDescription)", "Could not save game settings (\(error.localizedDescription)).") }
     }
 
     private func appendLog(_ message: String) {

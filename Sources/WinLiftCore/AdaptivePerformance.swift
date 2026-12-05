@@ -26,7 +26,7 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
                 onExit: @escaping @Sendable () -> Void,
                 report: @escaping @Sendable (PerformanceSnapshot) -> Void) throws {
         guard entry.steamGame != nil, let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) else {
-            throw WinLiftError.runtimeUnavailable("Steam 帧时间监测需要内置 Vulkan 调度模块。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("Steam 帧时间监测需要内置 Vulkan 调度模块。", "Steam frame timing requires the bundled Vulkan pacing layer."))
         }
         self.entry = entry
         self.store = store
@@ -232,13 +232,15 @@ final class AdaptiveSession: @unchecked Sendable {
          report: @escaping @Sendable (PerformanceSnapshot) -> Void) throws {
         self.layer = layer
         self.report = report
-        let folder = root.appendingPathComponent("Performance", isDirectory: true)
+        let folder = LibraryStore(root: root).configurationDirectory.appendingPathComponent("性能", isDirectory: true)
         monitoringPhase = entry.lowInputLatency == true ? .lowLatency : .monitoring
         if entry.lowInputLatency == true || monitoringOnly {
             control = nil
         } else {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            control = controlPath ?? folder.appendingPathComponent("\(UUID().uuidString).control")
+            let path = controlPath ?? LibraryStore(root: root).liveControlURL(for: UUID())
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            control = path
         }
         let profileURL = folder.appendingPathComponent("\(entry.id.uuidString).json")
         self.profileURL = profileURL

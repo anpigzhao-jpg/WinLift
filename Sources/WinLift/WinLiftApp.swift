@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WinLiftCore
 
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
@@ -49,17 +50,23 @@ struct WinLiftApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1000, height: 700)
         .commands {
+            CommandMenu(AppLanguage.text("语言", "Language")) {
+                Picker(AppLanguage.text("界面语言", "Interface Language"), selection: $model.language) {
+                    ForEach(AppLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
+                }.pickerStyle(.inline)
+            }
             CommandGroup(replacing: .newItem) {
-                Button("添加 EXE…", action: model.chooseFiles).keyboardShortcut("o")
+                Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
+                Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
             }
             CommandGroup(replacing: .appSettings) {
-                Button("运行设置…") {
+                Button(AppLanguage.text("运行设置…", "Run Settings…")) {
                     delegate.showMainWindow()
                     model.showSettings = true
                 }.keyboardShortcut(",")
             }
             CommandGroup(after: .windowArrangement) {
-                Button("显示主窗口") { delegate.showMainWindow() }
+                Button(AppLanguage.text("显示主窗口", "Show Main Window")) { delegate.showMainWindow() }
                     .keyboardShortcut("1", modifiers: .command)
             }
         }
@@ -68,7 +75,7 @@ struct WinLiftApp: App {
 
 @MainActor
 private struct LauncherWindow: View {
-    let model: AppModel
+    @ObservedObject var model: AppModel
     let delegate: ApplicationDelegate
     @Environment(\.openWindow) private var openWindow
 
@@ -79,7 +86,8 @@ private struct LauncherWindow: View {
 
     var body: some View {
         MainView(model: model)
-            .background(WindowObserver(delegate: delegate))
+            .environment(\.locale, model.language.locale)
+            .background(WindowObserver(delegate: delegate, title: AppLanguage.text("轻启 WinLift", "WinLift")))
             .onAppear {
                 delegate.model = model
                 delegate.openMainWindow = { [openWindow] in openWindow(id: WinLiftApp.mainWindowID) }
@@ -93,21 +101,27 @@ private struct LauncherWindow: View {
 @MainActor
 private struct WindowObserver: NSViewRepresentable {
     let delegate: ApplicationDelegate
+    let title: String
 
     func makeNSView(context: Context) -> Attachment {
         let view = Attachment()
         view.delegate = delegate
+        view.title = title
         return view
     }
 
-    func updateNSView(_ view: Attachment, context: Context) {}
+    func updateNSView(_ view: Attachment, context: Context) { view.title = title }
 
     final class Attachment: NSView {
         weak var delegate: ApplicationDelegate?
+        var title = "" { didSet { window?.title = title } }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window { delegate?.mainWindow = window }
+            if let window {
+                delegate?.mainWindow = window
+                window.title = title
+            }
         }
     }
 }

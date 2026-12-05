@@ -15,7 +15,7 @@ usage() {
 Usage: ./scripts/build-macos.sh [--arch arm64|x86_64|native|universal] [--skip-tests] [--wine-runtime DIR]
                                [--vulkan-headers DIR] [--output-dir DIR] [--dmg]
 
-Builds dist/WinLift.app and dist/WinLift-macos-ARCH.zip on macOS.
+Builds dist/WinLift/WinLift.app and dist/WinLift-macos-ARCH.zip on macOS.
 With --dmg, also build a drag-to-Applications disk image.
 Default architecture is arm64 for Apple Silicon. SIGN_IDENTITY may name an
 installed Developer ID certificate; the default is a local ad-hoc signature.
@@ -77,7 +77,8 @@ fi
 
 mkdir -p "$OUTPUT_DIR" "$CACHE_DIR/SwiftModules"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
-DEST="$OUTPUT_DIR/WinLift.app"
+WORKSPACE="$OUTPUT_DIR/WinLift"
+DEST="$WORKSPACE/WinLift.app"
 
 check_destination() {
   local processes
@@ -107,7 +108,10 @@ for TARGET_ARCH in "${ARCHES[@]}"; do
   BINARIES+=("$STAGE/WinLift-$TARGET_ARCH")
 done
 
-APP="$STAGE/WinLift.app"
+PACKAGE="$STAGE/WinLift"
+APP="$PACKAGE/WinLift.app"
+mkdir -p "$PACKAGE/配置" "$PACKAGE/下载" "$PACKAGE/游戏数据" "$PACKAGE/缓存" "$PACKAGE/日志"
+touch "$PACKAGE/.winlift-workspace"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [ "${#BINARIES[@]}" -eq 2 ]; then
   xcrun lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/WinLift"
@@ -123,6 +127,7 @@ chmod 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 chmod 644 "$APP/Contents/Info.plist" "$APP/Contents/Resources/"*
 if [ -n "$WINE_RUNTIME" ]; then
   ditto "$WINE_RUNTIME" "$APP/Contents/Resources/wine"
+  bash "$ROOT/scripts/bundle-windows-fonts.sh" "$APP/Contents/Resources/WindowsFonts"
   if [ -n "$VULKAN_HEADERS" ]; then
     LAYER="$APP/Contents/Resources/AdaptiveVulkanLayer"
     mkdir -p "$LAYER"
@@ -140,7 +145,7 @@ codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 
 ARCHIVE="$OUTPUT_DIR/WinLift-macos-$ARCH.zip"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$STAGE/archive.zip"
+ditto -c -k --sequesterRsrc --keepParent "$PACKAGE" "$STAGE/archive.zip"
 chmod 644 "$STAGE/archive.zip"
 if [ "$BUILD_DMG" -eq 1 ]; then
   VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
@@ -152,6 +157,8 @@ if [ "$BUILD_DMG" -eq 1 ]; then
   bash "$ROOT/scripts/package-dmg.sh" "$APP" "$STAGE/$DMG_NAME"
 fi
 if [ -d "$DEST" ]; then check_destination; fi
+mkdir -p "$WORKSPACE/配置" "$WORKSPACE/下载" "$WORKSPACE/游戏数据" "$WORKSPACE/缓存" "$WORKSPACE/日志"
+touch "$WORKSPACE/.winlift-workspace"
 if [ -e "$DEST" ]; then mv "$DEST" "$STAGE/previous.app"; fi
 if ! mv "$APP" "$DEST"; then
   if [ -d "$STAGE/previous.app" ]; then

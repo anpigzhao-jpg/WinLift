@@ -18,8 +18,10 @@ mkdir -p "$(dirname "$OUTPUT")"
 STAGE="$(mktemp -d "$(dirname "$OUTPUT")/.dmg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 PAYLOAD="$STAGE/payload"
-mkdir "$PAYLOAD"
-ditto "$APP" "$PAYLOAD/WinLift.app"
+FOLDER="$PAYLOAD/WinLift"
+mkdir -p "$FOLDER/配置" "$FOLDER/下载" "$FOLDER/游戏数据" "$FOLDER/缓存" "$FOLDER/日志"
+touch "$FOLDER/.winlift-workspace"
+ditto "$APP" "$FOLDER/WinLift.app"
 ln -s /Applications "$PAYLOAD/Applications"
 
 hdiutil create -quiet -srcfolder "$PAYLOAD" -volname WinLift -fs HFS+ \

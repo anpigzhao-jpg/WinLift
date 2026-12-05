@@ -4,6 +4,20 @@ import Metal
 #endif
 
 public enum WorkspacePaths {
+    public static let marker = ".winlift-workspace"
+
+    public static let root: URL = {
+        let folder = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: folder.appendingPathComponent(marker).path) { return folder }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/WinLift", isDirectory: true)
+    }()
+
+    static var legacyData: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
+        return support.appendingPathComponent("WinLift", isDirectory: true)
+    }
+
     public static let project: URL? = {
         let files = FileManager.default
         var directory = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent()
@@ -17,23 +31,19 @@ public enum WorkspacePaths {
         return nil
     }()
 
-    public static var caches: URL {
-        let files = FileManager.default
-        if let project, files.isWritableFile(atPath: project.path) {
-            return project.appendingPathComponent("Cache", isDirectory: true)
-        }
-        let caches = files.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? files.homeDirectoryForCurrentUser.appendingPathComponent(".cache", isDirectory: true)
-        return caches.appendingPathComponent("WinLift", isDirectory: true)
+    public static var caches: URL { LibraryStore().cacheDirectory }
+
+    public static func renderingCache(for entry: AppEntry, runtime: WineRuntime, root: URL = WorkspacePaths.root) -> URL {
+        LibraryStore(root: root).cacheDirectory.appendingPathComponent("渲染缓存", isDirectory: true)
+            .appendingPathComponent(namedFolder(entry.name, id: entry.id), isDirectory: true)
+            .appendingPathComponent(engineKey(for: runtime), isDirectory: true)
     }
 
-    public static func renderingCache(for entry: AppEntry, runtime: WineRuntime) -> URL {
-        let name = String(entry.name.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && $0 != "/" && $0 != ":" && $0 != "\\"
-        }.prefix(26)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        return caches.appendingPathComponent("Rendering", isDirectory: true)
-            .appendingPathComponent("\(name)-\(entry.id.uuidString)", isDirectory: true)
-            .appendingPathComponent(engineKey(for: runtime), isDirectory: true)
+    static func namedFolder(_ name: String, id: UUID) -> String {
+        let safeName = String(name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !"/:\\".unicodeScalars.contains($0)
+        }.prefix(42)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return safeName.isEmpty ? id.uuidString : "\(safeName)-\(id.uuidString)"
     }
 
     public static func engineKey(for runtime: WineRuntime) -> String {

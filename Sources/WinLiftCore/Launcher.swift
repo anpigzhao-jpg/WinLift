@@ -64,14 +64,30 @@ public final class WineLauncher: @unchecked Sendable {
                 }
                 if let preparation = plan.preparation {
                     onEvent(.preparing)
-                    emit("正在初始化独立 Wine 容器…\n")
+                    emit(AppLanguage.text("正在初始化独立 Wine 容器…\n", "Initializing a separate Wine bottle…\n"))
                     try FileManager.default.createDirectory(at: plan.prefix!, withIntermediateDirectories: true)
+                    try store.prepareNewWineProfile(in: plan.prefix!)
                     let code = try run(executable: preparation.executable, arguments: preparation.arguments,
                                        plan: plan, job: job, output: emit)
-                    guard code == 0 else { throw WinLiftError.processFailed("容器初始化", code) }
+                    guard code == 0 else { throw WinLiftError.processFailed(AppLanguage.text("容器初始化", "Wine bottle initialization"), code) }
                     try Data().write(to: plan.prefix!.appendingPathComponent(".winlift-ready"), options: .atomic)
                 }
                 try job.checkCancellation()
+                if let prefix = plan.prefix { try store.organizeWineProfile(in: prefix) }
+                if let prefix = plan.prefix, let fontPack = WineFontPack.bundled {
+                    do {
+                        let installed = try fontPack.install(in: prefix) { arguments in
+                            if arguments.first == "rundll32.exe" { emit(AppLanguage.text("正在为此容器安装中英文字体…\n", "Installing Chinese and English fonts in this bottle…\n")) }
+                            return try run(executable: runtime.executableURL, arguments: arguments,
+                                           plan: plan, job: job, output: emit)
+                        }
+                        if installed { emit(AppLanguage.text("已安装中英文字体和回退规则。\n", "Installed Chinese and English fonts and fallback rules.\n")) }
+                    } catch WinLiftError.cancelled {
+                        throw WinLiftError.cancelled
+                    } catch {
+                        emit(AppLanguage.text("字体安装将在下次启动时重试：\(error.localizedDescription)\n", "Font setup will retry on the next launch (\(error.localizedDescription)).\n"))
+                    }
+                }
                 var adaptive: AdaptiveSession?
                 let isSteam = URL(fileURLWithPath: entry.executablePath).lastPathComponent.lowercased() == "steam.exe"
                 if !isSteam, entry.steamGame == nil,
@@ -82,7 +98,7 @@ public final class WineLauncher: @unchecked Sendable {
                                                        root: store.root,
                                                        monitoringOnly: entry.adaptivePerformance != true, report: onPerformance)
                     } catch {
-                        emit("无法初始化自动调度：\(error.localizedDescription)\n")
+                        emit(AppLanguage.text("无法初始化自动调度：\(error.localizedDescription)\n", "Could not initialize adaptive pacing (\(error.localizedDescription)).\n"))
                     }
                 }
                 let session = adaptive
@@ -90,9 +106,9 @@ public final class WineLauncher: @unchecked Sendable {
                 var environment = plan.environment
                 if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
                     environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix)
-                    emit("性能配置 · \(PerformanceConfiguration(entry: entry).settings.backend.title)\n")
+                    emit(AppLanguage.text("性能配置 · \(PerformanceConfiguration(entry: entry).settings.backend.title)\n", "Performance settings · \(PerformanceConfiguration(entry: entry).settings.backend.title)\n"))
                 }
-                emit("启动 \(entry.name)\n")
+                emit(AppLanguage.text("启动 \(entry.name)\n", "Launching \(entry.name)\n"))
                 let code = try run(executable: runtime.executableURL, arguments: plan.arguments,
                                    plan: plan, job: job, environment: session?.launchEnvironment(environment) ?? environment,
                                    output: { chunk in session?.consume(chunk); emit(chunk) },
@@ -104,7 +120,7 @@ public final class WineLauncher: @unchecked Sendable {
                     if entry.steamGame != nil { _ = releaseJob() }
                     onEvent(.running)
                 })
-                emit("启动进程已退出（\(code)）。\n")
+                emit(AppLanguage.text("启动进程已退出（\(code)）。\n", "Launch process exited (\(code)).\n"))
                 complete(.finished(code))
             } catch {
                 if (error as? WinLiftError) == .cancelled { complete(.stopped) }
@@ -160,7 +176,7 @@ public final class WineLauncher: @unchecked Sendable {
             // Native libraries loaded by this process can also read the host environment.
             if executable.lastPathComponent.lowercased() != "steam.exe" {
                 for (key, value) in GameRules.cacheSettings(entry: entry, runtime: runtime, prefix: prefix,
-                                                           fex: config.settings.fexDiskCache) where environment[key] == nil {
+                                                           store: store, fex: config.settings.fexDiskCache) where environment[key] == nil {
                     environment[key] = value
                 }
             }
@@ -230,11 +246,11 @@ struct LaunchPlan {
     static func make(entry: AppEntry, runtime: WineRuntime, bottle: String?, store: LibraryStore,
                      availableBottles: [String]? = nil, showSteamWindow: Bool = false) throws -> LaunchPlan {
         guard FileManager.default.isExecutableFile(atPath: runtime.executableURL.path) else {
-            throw WinLiftError.runtimeUnavailable("找不到可执行的 Wine 程序，请检查设置。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到可执行的 Wine 程序，请检查设置。", "Check Run Settings for a valid Wine executable."))
         }
         let exe = URL(fileURLWithPath: entry.executablePath)
         let info = try PEInspector.inspect(exe)
-        guard !info.isDLL else { throw WinLiftError.invalidExecutable("DLL 不能直接启动。") }
+        guard !info.isDLL else { throw WinLiftError.invalidExecutable(AppLanguage.text("DLL 不能直接启动。", "A DLL cannot be launched directly.")) }
         guard info.architecture != .arm64 else { throw WinLiftError.unsupportedARMExecutable }
         var environment = ProcessInfo.processInfo.environment
         // A caller's development-shell prefix must never redirect another app.
@@ -245,10 +261,10 @@ struct LaunchPlan {
         environment["PATH"] = bin + ":" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         let workingDirectory = exe.deletingLastPathComponent()
         if showSteamWindow && (!entry.isSteamClient || runtime.kind != .wine) {
-            throw WinLiftError.runtimeUnavailable("显示 Steam 窗口需要 WinLift 的 Wine 容器。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("显示 Steam 窗口需要 WinLift 的 Wine 容器。", "Opening the Steam window requires a WinLift Wine bottle."))
         }
         if runtime.kind == .crossOver {
-            guard entry.steamGame == nil else { throw WinLiftError.runtimeUnavailable("此 Steam 游戏需要 WinLift 的内置 Wine。") }
+            guard entry.steamGame == nil else { throw WinLiftError.runtimeUnavailable(AppLanguage.text("此 Steam 游戏需要 WinLift 的内置 Wine。", "This Steam game requires WinLift's bundled Wine.")) }
             guard let bottle = bottle?.trimmingCharacters(in: .whitespacesAndNewlines), !bottle.isEmpty,
                   !bottle.contains("/"), !bottle.contains("\0"),
                   (availableBottles ?? RuntimeDiscovery.crossOverBottles()).contains(bottle)
@@ -263,15 +279,15 @@ struct LaunchPlan {
         environment.removeValue(forKey: "CX_BOTTLE_PATH")
         let installedPrefix = store.initializedBottle(containing: exe)
         if showSteamWindow && installedPrefix == nil {
-            throw WinLiftError.runtimeUnavailable("找不到 Steam 使用的 WinLift Wine 容器。")
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到 Steam 使用的 WinLift Wine 容器。", "The WinLift Wine bottle for Steam could not be found."))
         }
         if entry.steamGame != nil {
             guard installedPrefix != nil, info.architecture == entry.architecture,
                   exe.lastPathComponent.lowercased() == "steam.exe", entry.steamGame?.appID != 0 else {
-                throw WinLiftError.runtimeUnavailable("找不到该 Steam 游戏使用的 WinLift Steam 容器。")
+                throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到该 Steam 游戏使用的 WinLift Steam 容器。", "The WinLift Steam bottle for this game could not be found."))
             }
         }
-        let prefix = installedPrefix ?? store.bottleURL(for: entry.id)
+        let prefix = installedPrefix ?? store.bottleURL(for: entry.id, name: entry.name)
         environment["WINEPREFIX"] = prefix.path
         // Disable Wine diagnostic tracing, not application rendering or safety checks.
         environment["WINEDEBUG"] = "-all"
@@ -362,7 +378,7 @@ final class OutputPump: @unchecked Sendable {
     init(output: @escaping @Sendable (String) -> Void) throws {
         self.output = output
         descriptor = dup(pipe.fileHandleForReading.fileDescriptor)
-        guard descriptor >= 0 else { throw WinLiftError.runtimeUnavailable("无法建立运行日志管道。") }
+        guard descriptor >= 0 else { throw WinLiftError.runtimeUnavailable(AppLanguage.text("无法建立运行日志管道。", "Could not prepare the process log pipe.")) }
         _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
         source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
         try? pipe.fileHandleForReading.close()

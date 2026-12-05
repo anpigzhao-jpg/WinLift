@@ -53,8 +53,8 @@ public enum RuntimeDiscovery {
     public static func discover(customPath: String? = nil) -> [WineRuntime] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates: [(String, String)] = [
-            (customPath ?? "", "自定义引擎"),
-            (bundledWineURL?.path ?? "", "内置 Wine（Mach9）"),
+            (customPath ?? "", AppLanguage.text("自定义引擎", "Custom Engine")),
+            (bundledWineURL?.path ?? "", AppLanguage.text("内置 Wine（Mach9）", "Bundled Wine (Mach9)")),
             ("/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine", "CrossOver"),
             ("\(home)/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine", "CrossOver"),
             ("/opt/homebrew/bin/wine", "Wine · Homebrew"),
@@ -126,10 +126,10 @@ public enum RuntimeProbe {
                     watchdog.cancel()
                     pump.drainPending()
                     if state.timedOut {
-                        throw WinLiftError.runtimeUnavailable("检查超时，请检查引擎和 Rosetta 安装。")
+                        throw WinLiftError.runtimeUnavailable(AppLanguage.text("检查超时，请检查引擎和 Rosetta 安装。", "The engine check timed out. Check your engine and Rosetta installation."))
                     }
                     guard process.terminationStatus == 0 else {
-                        throw WinLiftError.runtimeUnavailable(state.output.isEmpty ? "引擎检查失败。" : state.output)
+                        throw WinLiftError.runtimeUnavailable(state.output.isEmpty ? AppLanguage.text("引擎检查失败。", "The engine check failed.") : state.output)
                     }
                     continuation.resume(returning: state.output.trimmingCharacters(in: .whitespacesAndNewlines))
                 } catch { continuation.resume(throwing: error) }
