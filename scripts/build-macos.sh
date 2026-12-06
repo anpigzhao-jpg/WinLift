@@ -110,7 +110,7 @@ done
 
 PACKAGE="$STAGE/WinLift"
 APP="$PACKAGE/WinLift.app"
-mkdir -p "$PACKAGE/配置" "$PACKAGE/下载" "$PACKAGE/游戏数据" "$PACKAGE/缓存" "$PACKAGE/日志"
+mkdir -p "$PACKAGE/Config" "$PACKAGE/Downloads" "$PACKAGE/GameData" "$PACKAGE/Cache" "$PACKAGE/Logs"
 touch "$PACKAGE/.winlift-workspace"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [ "${#BINARIES[@]}" -eq 2 ]; then
@@ -157,7 +157,7 @@ if [ "$BUILD_DMG" -eq 1 ]; then
   bash "$ROOT/scripts/package-dmg.sh" "$APP" "$STAGE/$DMG_NAME"
 fi
 if [ -d "$DEST" ]; then check_destination; fi
-mkdir -p "$WORKSPACE/配置" "$WORKSPACE/下载" "$WORKSPACE/游戏数据" "$WORKSPACE/缓存" "$WORKSPACE/日志"
+mkdir -p "$WORKSPACE/Config" "$WORKSPACE/Downloads" "$WORKSPACE/GameData" "$WORKSPACE/Cache" "$WORKSPACE/Logs"
 touch "$WORKSPACE/.winlift-workspace"
 if [ -e "$DEST" ]; then mv "$DEST" "$STAGE/previous.app"; fi
 if ! mv "$APP" "$DEST"; then

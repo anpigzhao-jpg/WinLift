@@ -86,6 +86,65 @@ public enum PEInspector {
         return ExecutableInfo(architecture: architecture, isDLL: little16(header, 22) & 0x2000 != 0)
     }
 
+    static func importedLibraries(_ url: URL) -> Set<String> {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return [] }
+        func read(_ offset: UInt64, _ count: Int) -> Data? {
+            guard offset <= size, UInt64(count) <= size - offset else { return nil }
+            do {
+                try handle.seek(toOffset: offset)
+                guard let data = try handle.read(upToCount: count), data.count == count else { return nil }
+                return data
+            } catch { return nil }
+        }
+        guard let dos = read(0, 64), little16(dos, 0) == 0x5a4d else { return [] }
+        let peOffset = UInt64(little32(dos, 60))
+        guard peOffset >= 64, let pe = read(peOffset, 24), little32(pe, 0) == 0x4550 else { return [] }
+        let sectionCount = Int(little16(pe, 6))
+        let optionalSize = Int(little16(pe, 20))
+        guard (1...96).contains(sectionCount), (112...4096).contains(optionalSize),
+              let optional = read(peOffset + 24, optionalSize),
+              let sections = read(peOffset + 24 + UInt64(optionalSize), sectionCount * 40) else { return [] }
+        let directoryOffset: Int
+        switch little16(optional, 0) {
+        case 0x10b: directoryOffset = 96
+        case 0x20b: directoryOffset = 112
+        default: return []
+        }
+        guard optionalSize >= directoryOffset + 16, little32(optional, directoryOffset - 4) >= 2 else { return [] }
+
+        func range(for rva: UInt32) -> (offset: UInt64, remaining: UInt64)? {
+            for index in stride(from: 0, to: sections.count, by: 40) {
+                let start = little32(sections, index + 12)
+                let length = little32(sections, index + 16)
+                guard rva >= start, rva - start < length else { continue }
+                let delta = UInt64(rva - start)
+                let offset = UInt64(little32(sections, index + 20)) + delta
+                guard offset < size else { return nil }
+                return (offset, min(UInt64(length) - delta, size - offset))
+            }
+            return nil
+        }
+
+        let importRVA = little32(optional, directoryOffset + 8)
+        let importSize = UInt64(little32(optional, directoryOffset + 12))
+        guard importRVA != 0, let table = range(for: importRVA) else { return [] }
+        let count = Int(min(importSize, table.remaining, 512 * 20) / 20) * 20
+        guard count >= 20, let descriptors = read(table.offset, count) else { return [] }
+
+        var libraries: Set<String> = []
+        for index in stride(from: 0, to: descriptors.count, by: 20) {
+            let rva = little32(descriptors, index + 12)
+            if rva == 0 { return libraries }
+            guard let name = range(for: rva), let bytes = read(name.offset, Int(min(256, name.remaining))),
+                  let end = bytes.firstIndex(of: 0), end > 0,
+                  let library = String(bytes: bytes[..<end], encoding: .ascii) else { return [] }
+            libraries.insert(library.lowercased())
+        }
+        return []
+    }
+
     private static func little16(_ data: Data, _ index: Int) -> UInt16 {
         UInt16(data[index]) | UInt16(data[index + 1]) << 8
     }

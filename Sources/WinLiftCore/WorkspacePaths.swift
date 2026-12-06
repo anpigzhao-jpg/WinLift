@@ -34,17 +34,29 @@ public enum WorkspacePaths {
     public static var caches: URL { LibraryStore().cacheDirectory }
 
     public static func renderingCache(for entry: AppEntry, runtime: WineRuntime, root: URL = WorkspacePaths.root) -> URL {
-        LibraryStore(root: root).cacheDirectory.appendingPathComponent("渲染缓存", isDirectory: true)
+        LibraryStore(root: root).cacheDirectory.appendingPathComponent("Rendering", isDirectory: true)
             .appendingPathComponent(namedFolder(entry.name, id: entry.id), isDirectory: true)
             .appendingPathComponent(engineKey(for: runtime), isDirectory: true)
     }
 
     static func namedFolder(_ name: String, id: UUID) -> String {
-        let safeName = String(name.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && !"/:\\".unicodeScalars.contains($0)
-        }.prefix(42)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let safeName = String(asciiName(name, fallback: "").prefix(42))
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         return safeName.isEmpty ? id.uuidString : "\(safeName)-\(id.uuidString)"
     }
+
+    static func asciiName(_ name: String, fallback: String) -> String {
+        let latin = name.applyingTransform(.toLatin, reverse: false) ?? name
+        let plain = latin.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        let cleaned = plain.replacingOccurrences(of: #"[^A-Za-z0-9._ ()-]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". -"))
+        guard !cleaned.isEmpty,
+              cleaned.range(of: #"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)"#, options: [.regularExpression, .caseInsensitive]) == nil
+        else { return fallback }
+        return cleaned
+    }
+
+    static func identifier(in name: String) -> UUID? { UUID(uuidString: String(name.suffix(36))) }
 
     public static func engineKey(for runtime: WineRuntime) -> String {
         let values = try? runtime.executableURL.resolvingSymlinksInPath()

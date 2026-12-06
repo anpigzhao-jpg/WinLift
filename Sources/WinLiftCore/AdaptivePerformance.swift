@@ -1,7 +1,9 @@
 import Foundation
 
-public struct PerformanceSnapshot: Sendable {
-    public enum Phase: Sendable { case measuring, testing, tuned, reverted, lowLatency, monitoring }
+public struct PerformanceSnapshot: Encodable, Sendable {
+    public enum Phase: String, Sendable, Encodable {
+        case measuring, testing, tuned, reverted, belowTarget, lowLatency, monitoring
+    }
 
     public let framesPerSecond: Double
     public let p95Milliseconds: Double
@@ -18,6 +20,7 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
     private let entry: AppEntry
     private let store: LibraryStore
     private let onExit: @Sendable () -> Void
+    private let pollingSeconds: Int
     private var attachedPID: Int32?
     private var misses = 0
     private var stopped = false
@@ -31,6 +34,8 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
         self.entry = entry
         self.store = store
         self.onExit = onExit
+        let settings = PerformanceConfiguration(entry: entry)
+        pollingSeconds = settings.adaptive && !settings.lowLatency ? settings.settings.pacingIntensity.sampleSeconds : 1
         live = store.liveFrameURL(for: entry.id)
         let location = live
         try VulkanFrameCapture.start(at: location)
@@ -44,7 +49,7 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
             throw error
         }
         timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(150))
+        timer.schedule(deadline: .now(), repeating: .seconds(pollingSeconds), leeway: .milliseconds(150))
         timer.setEventHandler { [weak self] in self?.poll() }
         timer.resume()
     }
@@ -52,7 +57,7 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
     public func stop() { queue.async { [self] in finish() } }
 
     private func poll() {
-        if attachedPID == nil || misses > 0 {
+        if attachedPID == nil || (misses > 0 && misses.isMultiple(of: 3)) {
             attachedPID = try? MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: nil)
             if let attachedPID { session.attach(to: attachedPID) }
         }
@@ -62,7 +67,7 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
             misses = 0
             session.consume(String(decoding: bytes, as: UTF8.self))
         }
-        if misses >= 90 { finish() }
+        if misses >= 90 / pollingSeconds { finish() }
     }
 
     private func finish() {
@@ -94,9 +99,9 @@ struct PresentSample {
               let pid = Int(fields[1]), pid > 0,
               let id = UInt64(fields[2]), id > 0,
               let count = Int(fields[3]), (8...320).contains(count),
-              let mean = Int(fields[4]), (500...250_000).contains(mean),
-              let p95 = Int(fields[5]), (500...250_000).contains(p95),
-              let cap = Int(fields[6]), cap == 0 || (30...144).contains(cap) else { return nil }
+              let mean = Int(fields[4]), (500...1_000_000).contains(mean),
+              let p95 = Int(fields[5]), (500...1_000_000).contains(p95),
+              let cap = Int(fields[6]), cap == 0 || (30...240).contains(cap) else { return nil }
         stream = FrameStream(pid: pid, id: id)
         self.count = count
         self.mean = Double(mean) / 1000
@@ -125,34 +130,33 @@ struct PacingController {
         case testing(cap: Int, baseline: FrameWindow)
         case tuned(cap: Int, baseline: FrameWindow)
         case reverted
+        case belowTarget
     }
 
     private static let limits = [30, 36, 40, 45, 48, 50, 60, 72, 80, 90, 100, 120, 144]
+    private static let targetLimits = Array(Set(limits + GameSettings.frameRateTargets)).sorted()
+    private let target: Int?
+    private let intensity: AdaptiveIntensity
     private var phase: Phase = .measuring
     private var windows: [PresentSample] = []
     private var warmup = 0
+    private var belowTargetCount = 0
+    private var recoveryCount = 0
+    private var tunedChecks = 0
     private var rejectedCaps = Set<Int>()
     private(set) var requestedCap = 0
     private(set) var learnedCap: Int?
 
-    init(learnedCap: Int? = nil) { self.learnedCap = learnedCap }
+    init(settings: GameSettings = GameSettings(), learnedCap: Int? = nil) {
+        target = settings.frameRateTarget
+        intensity = settings.pacingIntensity
+        self.learnedCap = learnedCap
+    }
 
     mutating func ingest(_ sample: PresentSample) -> PerformanceSnapshot {
+        let fps = 1000 / sample.mean
         if sample.cap == requestedCap {
-            if warmup > 0 { warmup -= 1 }
-            else {
-                windows.append(sample)
-                let required = switch phase {
-                case .measuring: 12
-                case .testing: 10
-                case .tuned: 12
-                case .reverted: 24
-                }
-                if windows.count >= required {
-                    evaluate(FrameWindow(windows))
-                    windows.removeAll(keepingCapacity: true)
-                }
-            }
+            collect(sample, fps: fps)
         }
 
         let displayPhase: PerformanceSnapshot.Phase = switch phase {
@@ -160,28 +164,86 @@ struct PacingController {
         case .testing: .testing
         case .tuned: .tuned
         case .reverted: .reverted
+        case .belowTarget: .belowTarget
         }
-        return PerformanceSnapshot(framesPerSecond: 1000 / sample.mean, p95Milliseconds: sample.p95,
+        return PerformanceSnapshot(framesPerSecond: fps, p95Milliseconds: sample.p95,
                                    frameLimit: sample.cap == 0 ? nil : sample.cap, phase: displayPhase)
+    }
+
+    private var measurementWindows: Int {
+        switch intensity {
+        case .low: 14
+        case .standard: 12
+        case .high: 8
+        }
+    }
+
+    private func meetsTarget(_ fps: Double) -> Bool {
+        // Allow fractional refresh rates and rounding at the target.
+        target.map { fps >= Double($0) * 0.99 } ?? true
+    }
+
+    private mutating func collect(_ sample: PresentSample, fps: Double) {
+        if case .belowTarget = phase {
+            recoveryCount = meetsTarget(fps) ? recoveryCount + 1 : 0
+            if recoveryCount >= measurementWindows / 2 {
+                phase = .measuring
+                belowTargetCount = 0
+            }
+            return
+        }
+        belowTargetCount = meetsTarget(fps) ? 0 : belowTargetCount + 1
+        if belowTargetCount >= 2 {
+            if requestedCap > 0 { revert(requestedCap) }
+            phase = .belowTarget
+            recoveryCount = 0
+            windows.removeAll(keepingCapacity: true)
+            return
+        }
+        if warmup > 0 {
+            warmup -= 1
+            return
+        }
+        windows.append(sample)
+        let required = switch phase {
+        case .measuring, .tuned: measurementWindows
+        case .testing: measurementWindows - 2
+        case .reverted: measurementWindows * 2
+        case .belowTarget: measurementWindows
+        }
+        if windows.count >= required {
+            evaluate(FrameWindow(windows))
+            windows.removeAll(keepingCapacity: true)
+        }
     }
 
     private mutating func evaluate(_ window: FrameWindow) {
         switch phase {
         case .measuring, .reverted:
-            guard window.variation >= 1.35 else { phase = .measuring; return }
-            let candidates = Self.limits.filter {
-                Double($0) >= window.fps * 0.80 && Double($0) <= window.fps * 0.94
-                    && !rejectedCaps.contains($0)
+            let threshold = switch intensity {
+            case .low: 1.50
+            case .standard: 1.35
+            case .high: 1.25
             }
-            let preferred = learnedCap.flatMap { candidates.contains($0) ? $0 : nil }
-            guard let cap = preferred ?? candidates.last else { phase = .measuring; return }
+            guard window.variation >= threshold else { phase = .measuring; return }
+            let limits = target == nil ? Self.limits : Self.targetLimits
+            let candidates = limits.filter {
+                Double($0) >= window.fps * 0.80 && Double($0) <= window.fps * 0.94
+                    && $0 >= (target ?? 0) && !rejectedCaps.contains($0)
+            }
+            guard let highest = candidates.last else { phase = .measuring; return }
+            let preferred = learnedCap.flatMap {
+                candidates.contains($0) && (target == nil || Double($0) >= Double(highest) * 0.97) ? $0 : nil
+            }
+            let cap = preferred ?? highest
             requestedCap = cap
             warmup = 2
             phase = .testing(cap: cap, baseline: window)
         case .testing(let cap, let baseline):
-            if window.p95 <= baseline.p95 * 0.90, window.variation <= baseline.variation * 0.88,
+            if meetsTarget(window.fps), window.p95 <= baseline.p95 * 0.90, window.variation <= baseline.variation * 0.88,
                window.fps >= baseline.fps * 0.78, window.fps <= Double(cap) * 1.05 {
                 learnedCap = cap
+                tunedChecks = 0
                 phase = .tuned(cap: cap, baseline: baseline)
             } else {
                 revert(cap)
@@ -189,7 +251,17 @@ struct PacingController {
         case .tuned(let cap, let baseline):
             if window.p95 > baseline.p95 * 1.12 || window.fps < Double(cap) * 0.80 {
                 revert(cap)
+            } else if target != nil {
+                tunedChecks += 1
+                if tunedChecks >= 4 {
+                    // Recheck the uncapped baseline when the workload has had time to change.
+                    requestedCap = 0
+                    warmup = 2
+                    phase = .measuring
+                }
             }
+        case .belowTarget:
+            break
         }
     }
 
@@ -215,6 +287,7 @@ final class AdaptiveSession: @unchecked Sendable {
     private let monitoringPhase: PerformanceSnapshot.Phase
     private let profileURL: URL
     private let report: @Sendable (PerformanceSnapshot) -> Void
+    private let settings: GameSettings
     private var profile: Profile
     private var controller: PacingController
     private var partial = ""
@@ -232,7 +305,8 @@ final class AdaptiveSession: @unchecked Sendable {
          report: @escaping @Sendable (PerformanceSnapshot) -> Void) throws {
         self.layer = layer
         self.report = report
-        let folder = LibraryStore(root: root).configurationDirectory.appendingPathComponent("性能", isDirectory: true)
+        settings = entry.gameSettings ?? GameSettings()
+        let folder = LibraryStore(root: root).configurationDirectory.appendingPathComponent("Performance", isDirectory: true)
         monitoringPhase = entry.lowInputLatency == true ? .lowLatency : .monitoring
         if entry.lowInputLatency == true || monitoringOnly {
             control = nil
@@ -254,7 +328,7 @@ final class AdaptiveSession: @unchecked Sendable {
             .flatMap { try? JSONDecoder().decode(Profile.self, from: $0) }
         let loaded = previous.flatMap { $0.fingerprint == fingerprint ? $0 : nil }
         profile = loaded ?? Profile(fingerprint: fingerprint, learnedCap: nil, measuredFrames: 0)
-        controller = PacingController(learnedCap: loaded?.learnedCap)
+        controller = PacingController(settings: settings, learnedCap: loaded?.learnedCap)
     }
 
     func launchEnvironment(_ original: [String: String]) -> [String: String] {
@@ -263,6 +337,7 @@ final class AdaptiveSession: @unchecked Sendable {
         env[pathKey] = ([layer.path] + (env[pathKey].map { [$0] } ?? [])).joined(separator: ":")
         env["VK_INSTANCE_LAYERS"] = ([Self.layerName] + (env["VK_INSTANCE_LAYERS"].map { [$0] } ?? [])).joined(separator: ":")
         env["WINLIFT_FRAME_CONTROL"] = control?.path
+        env["WINLIFT_FRAME_SAMPLE_SECONDS"] = control.map { _ in String(settings.pacingIntensity.sampleSeconds) }
         return env
     }
 
@@ -312,7 +387,7 @@ final class AdaptiveSession: @unchecked Sendable {
             return
         }
         if changedStream || idle {
-            controller = PacingController(learnedCap: profile.learnedCap)
+            controller = PacingController(settings: settings, learnedCap: profile.learnedCap)
         }
         let snapshot = controller.ingest(sample)
         profile.measuredFrames += sample.count

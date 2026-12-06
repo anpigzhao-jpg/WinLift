@@ -20,6 +20,7 @@ public final class WineLauncher: @unchecked Sendable {
     private let store: LibraryStore
     private let lock = NSLock()
     private var jobs: [UUID: LaunchJob] = [:]
+    private var runFolders: [UUID: URL] = [:]
 
     public init(root: URL = LibraryStore.defaultRoot) { store = LibraryStore(root: root) }
 
@@ -29,6 +30,7 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     public func launch(entry: AppEntry, runtime: WineRuntime, crossOverBottle: String? = nil,
+                       diagnostics: DiagnosticRun? = nil,
                        onPerformance: (@Sendable (PerformanceSnapshot) -> Void)? = nil,
                        onProcessStarted: (@Sendable (Int32) -> Void)? = nil,
                        onEvent: @escaping @Sendable (LaunchEvent) -> Void) throws {
@@ -39,6 +41,16 @@ public final class WineLauncher: @unchecked Sendable {
         lock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let archive = diagnostics ?? (try? store.startDiagnosticRun(for: entry, runtime: runtime))
+            setRunFolder(archive?.directory, for: entry.id)
+            let forward: @Sendable (String) -> Void = { onEvent(.output($0)) }
+            let emit: @Sendable (String) -> Void = { chunk in
+                archive?.record(chunk)
+                forward(chunk)
+            }
+            if archive == nil {
+                forward(AppLanguage.text("无法写入诊断归档。\n", "Could not open the diagnostic archive.\n"))
+            }
             func releaseJob() -> Bool {
                 lock.lock()
                 defer { lock.unlock() }
@@ -57,10 +69,9 @@ public final class WineLauncher: @unchecked Sendable {
                    (try? MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: nil)) != nil {
                     throw WinLiftError.alreadyRunning
                 }
-                let log = try LaunchLog(url: store.logURL(for: entry.id))
-                let emit: @Sendable (String) -> Void = { chunk in
-                    log.write(chunk)
-                    onEvent(.output(chunk))
+                let raw = archive?.directory.appendingPathComponent("frames.log") ?? store.frameCaptureURL(for: entry.id)
+                if entry.gameSettings?.vulkanTiming == true, RuntimeDiscovery.adaptiveLayer(for: runtime) != nil {
+                    try? VulkanFrameCapture.start(at: raw)
                 }
                 if let preparation = plan.preparation {
                     onEvent(.preparing)
@@ -68,7 +79,7 @@ public final class WineLauncher: @unchecked Sendable {
                     try FileManager.default.createDirectory(at: plan.prefix!, withIntermediateDirectories: true)
                     try store.prepareNewWineProfile(in: plan.prefix!)
                     let code = try run(executable: preparation.executable, arguments: preparation.arguments,
-                                       plan: plan, job: job, output: emit)
+                                       plan: plan, job: job, diagnostics: archive, output: forward)
                     guard code == 0 else { throw WinLiftError.processFailed(AppLanguage.text("容器初始化", "Wine bottle initialization"), code) }
                     try Data().write(to: plan.prefix!.appendingPathComponent(".winlift-ready"), options: .atomic)
                 }
@@ -79,7 +90,7 @@ public final class WineLauncher: @unchecked Sendable {
                         let installed = try fontPack.install(in: prefix) { arguments in
                             if arguments.first == "rundll32.exe" { emit(AppLanguage.text("正在为此容器安装中英文字体…\n", "Installing Chinese and English fonts in this bottle…\n")) }
                             return try run(executable: runtime.executableURL, arguments: arguments,
-                                           plan: plan, job: job, output: emit)
+                                           plan: plan, job: job, diagnostics: archive, output: forward)
                         }
                         if installed { emit(AppLanguage.text("已安装中英文字体和回退规则。\n", "Installed Chinese and English fonts and fallback rules.\n")) }
                     } catch WinLiftError.cancelled {
@@ -96,7 +107,10 @@ public final class WineLauncher: @unchecked Sendable {
                     do {
                         adaptive = try AdaptiveSession(entry: entry, runtime: runtime, layer: layer,
                                                        root: store.root,
-                                                       monitoringOnly: entry.adaptivePerformance != true, report: onPerformance)
+                                                       monitoringOnly: entry.adaptivePerformance != true) { sample in
+                            archive?.record(sample)
+                            onPerformance(sample)
+                        }
                     } catch {
                         emit(AppLanguage.text("无法初始化自动调度：\(error.localizedDescription)\n", "Could not initialize adaptive pacing (\(error.localizedDescription)).\n"))
                     }
@@ -105,13 +119,16 @@ public final class WineLauncher: @unchecked Sendable {
                 defer { session?.finish() }
                 var environment = plan.environment
                 if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
-                    environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix)
-                    emit(AppLanguage.text("性能配置 · \(PerformanceConfiguration(entry: entry).settings.backend.title)\n", "Performance settings · \(PerformanceConfiguration(entry: entry).settings.backend.title)\n"))
+                    let automatic = (try? store.loadSettings().automaticGraphics) ?? true
+                    let graphics = GraphicsPlan.resolve(entry, enabled: automatic)
+                    environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix,
+                                                       graphics: graphics, runFolder: archive?.directory)
+                    emit(AppLanguage.text("图形方案 · \(graphics.summary)\n", "Graphics profile · \(graphics.summary)\n"))
                 }
                 emit(AppLanguage.text("启动 \(entry.name)\n", "Launching \(entry.name)\n"))
                 let code = try run(executable: runtime.executableURL, arguments: plan.arguments,
                                    plan: plan, job: job, environment: session?.launchEnvironment(environment) ?? environment,
-                                   output: { chunk in session?.consume(chunk); emit(chunk) },
+                                   diagnostics: archive, output: { chunk in session?.consume(chunk); forward(chunk) },
                                    started: { pid in
                     session?.attach(to: pid)
                     onProcessStarted?(pid)
@@ -123,16 +140,23 @@ public final class WineLauncher: @unchecked Sendable {
                 emit(AppLanguage.text("启动进程已退出（\(code)）。\n", "Launch process exited (\(code)).\n"))
                 complete(.finished(code))
             } catch {
-                if (error as? WinLiftError) == .cancelled { complete(.stopped) }
-                else { complete(.failed(error.localizedDescription)) }
+                if (error as? WinLiftError) == .cancelled {
+                    archive?.record(AppLanguage.text("启动已停止。\n", "Launch stopped.\n"))
+                    complete(.stopped)
+                } else {
+                    archive?.record(error.localizedDescription + "\n")
+                    complete(.failed(error.localizedDescription))
+                }
             }
         }
     }
 
-    public func refreshSteamRules(for entry: AppEntry, runtime: WineRuntime) throws {
-        guard RuntimeDiscovery.isBundledWine(runtime), entry.steamGame != nil,
-              let prefix = store.initializedBottle(containing: URL(fileURLWithPath: entry.executablePath)) else { return }
-        _ = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime)
+    public func refreshSteamRules(for entry: AppEntry, runtime: WineRuntime) async throws {
+        try await Task.detached(priority: .utility) { [self] in
+            guard RuntimeDiscovery.isBundledWine(runtime), entry.steamGame != nil,
+                  let prefix = store.initializedBottle(containing: URL(fileURLWithPath: entry.executablePath)) else { return }
+            _ = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime, runFolders: currentRunFolders())
+        }.value
     }
 
     public func showSteamWindow(entry: AppEntry, runtime: WineRuntime) async throws {
@@ -141,7 +165,8 @@ public final class WineLauncher: @unchecked Sendable {
                                            showSteamWindow: true)
             var environment = plan.environment
             if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
-                environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix)
+                let graphics = GraphicsPlan.resolve(entry, enabled: false)
+                environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix, graphics: graphics)
             }
 
             // Steam forwards this request to its existing instance. If it
@@ -158,12 +183,13 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     private func gameEnvironment(_ original: [String: String], entry: AppEntry, runtime: WineRuntime,
-                                 prefix: URL) throws -> [String: String] {
+                                 prefix: URL, graphics: GraphicsPlan, runFolder: URL? = nil) throws -> [String: String] {
         var environment = original
         let executable = URL(fileURLWithPath: entry.executablePath)
         var rules: [String] = []
         if executable.lastPathComponent.lowercased() == "steam.exe" {
-            let file = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime, replacing: entry)
+            let file = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime,
+                                                     replacing: entry, runFolders: currentRunFolders())
             if environment["WINE_COMPATDB_FILE"] == nil {
                 environment["WINE_COMPATDB_FILE"] = file.path
             } else {
@@ -172,7 +198,8 @@ public final class WineLauncher: @unchecked Sendable {
         }
         if entry.steamGame == nil {
             let config = PerformanceConfiguration(entry: entry)
-            rules += GameRules.ruleLines(entry: entry, runtime: runtime, prefix: prefix, store: store)
+            rules += GameRules.ruleLines(entry: entry, runtime: runtime, prefix: prefix, store: store,
+                                         graphics: graphics, runFolder: runFolder)
             // Native libraries loaded by this process can also read the host environment.
             if executable.lastPathComponent.lowercased() != "steam.exe" {
                 for (key, value) in GameRules.cacheSettings(entry: entry, runtime: runtime, prefix: prefix,
@@ -180,11 +207,12 @@ public final class WineLauncher: @unchecked Sendable {
                     environment[key] = value
                 }
             }
-            if config.usesTwoFrames && executable.lastPathComponent.lowercased() != "steam.exe" {
+            if config.usesTwoFrames(with: graphics) && executable.lastPathComponent.lowercased() != "steam.exe" {
                 environment["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = "2"
             }
             if executable.lastPathComponent.lowercased() != "steam.exe" && (config.adaptive || config.settings.vulkanTiming) {
-                environment["WINLIFT_FRAME_RAW_PATH"] = store.frameCaptureURL(for: entry.id).path
+                environment["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
+                    ?? store.frameCaptureURL(for: entry.id)).path
             }
         }
         if !rules.isEmpty {
@@ -192,6 +220,18 @@ public final class WineLauncher: @unchecked Sendable {
                 .joined(separator: "\n")
         }
         return environment
+    }
+
+    private func setRunFolder(_ url: URL?, for id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        runFolders[id] = url
+    }
+
+    private func currentRunFolders() -> [UUID: URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return runFolders
     }
 
     public func stop(entryID: UUID) {
@@ -206,13 +246,17 @@ public final class WineLauncher: @unchecked Sendable {
 
     private func run(executable: URL, arguments: [String], plan: LaunchPlan, job: LaunchJob,
                      environment: [String: String]? = nil,
+                     diagnostics: DiagnosticRun?,
                      output: @escaping @Sendable (String) -> Void, started: ((Int32) -> Void)? = nil) throws -> Int32 {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = plan.workingDirectory
         process.environment = environment ?? plan.environment
-        let pump = try OutputPump(output: output)
+        let pump = try OutputPump { bytes in
+            diagnostics?.record(bytes)
+            output(String(decoding: bytes, as: UTF8.self))
+        }
         process.standardOutput = pump.pipe.fileHandleForWriting
         process.standardError = pump.pipe.fileHandleForWriting
         do { try job.start(process) }
@@ -342,40 +386,17 @@ private final class LaunchJob: @unchecked Sendable {
     }
 }
 
-private final class LaunchLog: @unchecked Sendable {
-    private let handle: FileHandle
-    private let lock = NSLock()
-    private var count = 0
-    private let limit = 2 * 1024 * 1024
-
-    init(url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data().write(to: url, options: .atomic)
-        handle = try FileHandle(forWritingTo: url)
-    }
-
-    func write(_ text: String) {
-        lock.lock(); defer { lock.unlock() }
-        let data = Data(text.utf8).prefix(max(0, limit - count))
-        guard !data.isEmpty else { return }
-        try? handle.write(contentsOf: data)
-        count += data.count
-    }
-
-    deinit { try? handle.close() }
-}
-
 /// Nonblocking pipe reader. It outlives a detached wrapper until its remaining
-/// children close stdout; memory and on-disk log size stay bounded.
+/// children close stdout. Output is archived in bounded chunks.
 final class OutputPump: @unchecked Sendable {
     let pipe = Pipe()
     private let descriptor: Int32
     private let queue = DispatchQueue(label: "app.winlift.output", qos: .utility)
     private let source: DispatchSourceRead
     private var active = true
-    private let output: @Sendable (String) -> Void
+    private let output: @Sendable (Data) -> Void
 
-    init(output: @escaping @Sendable (String) -> Void) throws {
+    init(output: @escaping @Sendable (Data) -> Void) throws {
         self.output = output
         descriptor = dup(pipe.fileHandleForReading.fileDescriptor)
         guard descriptor >= 0 else { throw WinLiftError.runtimeUnavailable(AppLanguage.text("无法建立运行日志管道。", "Could not prepare the process log pipe.")) }
@@ -396,7 +417,7 @@ final class OutputPump: @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: 8192)
         for _ in 0..<32 {
             let count = read(descriptor, &buffer, buffer.count)
-            if count > 0 { output(String(decoding: buffer.prefix(count), as: UTF8.self)) }
+            if count > 0 { output(Data(buffer.prefix(count))) }
             else if count == 0 { finish(); return }
             else if errno == EAGAIN || errno == EWOULDBLOCK { return }
             else if errno != EINTR { finish(); return }

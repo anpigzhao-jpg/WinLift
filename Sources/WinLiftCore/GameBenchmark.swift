@@ -89,31 +89,92 @@ public struct BenchmarkChoice: Sendable {
 }
 
 public extension LibraryStore {
+    private static let benchmarkLock = NSLock()
+
+    var benchmarkDirectory: URL { logsDirectory.appendingPathComponent("Benchmarks", isDirectory: true) }
+
     func frameCaptureURL(for id: UUID) -> URL { frameChannel(id, suffix: "frames") }
     func liveFrameURL(for id: UUID) -> URL { frameChannel(id, suffix: "live") }
     func liveControlURL(for id: UUID) -> URL { frameChannel(id, suffix: "control") }
 
     private func frameChannel(_ id: UUID, suffix: String) -> URL {
-        cacheDirectory.appendingPathComponent("运行时记录", isDirectory: true)
+        cacheDirectory.appendingPathComponent("RunRecords", isDirectory: true)
             .appendingPathComponent("\(id.uuidString).\(suffix)")
     }
 
     func benchmarkRuns(for id: UUID) throws -> [BenchmarkRun] {
-        let url = benchmarkURL(id)
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        return try JSONDecoder().decode([BenchmarkRun].self, from: Data(contentsOf: url))
+        Self.benchmarkLock.lock()
+        defer { Self.benchmarkLock.unlock() }
+        return try readBenchmarkHistory(id).filter { $0.date >= Date().addingTimeInterval(-Self.diagnosticRetention) }
     }
 
     func appendBenchmark(_ run: BenchmarkRun, for id: UUID) throws -> [BenchmarkRun] {
-        let saved = [run] + (try benchmarkRuns(for: id)).prefix(59)
-        let url = benchmarkURL(id)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+        Self.benchmarkLock.lock()
+        defer { Self.benchmarkLock.unlock() }
+        let limit = Date().addingTimeInterval(-Self.diagnosticRetention)
+        let saved = [run] + (try readBenchmarkHistory(id)).filter { $0.date >= limit }
+        try saveBenchmarkHistory(saved, for: id)
         return saved
     }
 
-    private func benchmarkURL(_ id: UUID) -> URL {
-        configurationDirectory.appendingPathComponent("基准测试", isDirectory: true).appendingPathComponent("\(id.uuidString).json")
+    internal func pruneBenchmarkHistory(before limit: Date) {
+        Self.benchmarkLock.lock()
+        defer { Self.benchmarkLock.unlock() }
+        let files = FileManager.default
+        var ids: Set<UUID> = []
+        for folder in [benchmarkDirectory, legacyBenchmarkDirectory] {
+            let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+            let items = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for item in items where item.pathExtension == "json" {
+                if let id = UUID(uuidString: item.deletingPathExtension().lastPathComponent) { ids.insert(id) }
+            }
+        }
+        for id in ids {
+            guard let history = try? readBenchmarkHistory(id) else { continue }
+            let kept = history.filter { $0.date >= limit }
+            if kept.count != history.count || files.fileExists(atPath: benchmarkURL(id, in: legacyBenchmarkDirectory).path) {
+                try? saveBenchmarkHistory(kept, for: id)
+            }
+        }
+    }
+
+    private var legacyBenchmarkDirectory: URL {
+        configurationDirectory.appendingPathComponent("Benchmarks", isDirectory: true)
+    }
+
+    private func benchmarkURL(_ id: UUID, in folder: URL) -> URL {
+        folder.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private func readBenchmarkHistory(_ id: UUID) throws -> [BenchmarkRun] {
+        var runs: [BenchmarkRun] = []
+        for folder in [benchmarkDirectory, legacyBenchmarkDirectory] {
+            if FileManager.default.fileExists(atPath: folder.path) {
+                let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else { throw CocoaError(.fileReadCorruptFile) }
+            }
+            let path = benchmarkURL(id, in: folder)
+            guard FileManager.default.fileExists(atPath: path.path) else { continue }
+            let values = try path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { throw CocoaError(.fileReadCorruptFile) }
+            runs += try JSONDecoder().decode([BenchmarkRun].self, from: Data(contentsOf: path))
+        }
+        var seen: Set<UUID> = []
+        return runs.filter { seen.insert($0.id).inserted }.sorted { $0.date > $1.date }
+    }
+
+    private func saveBenchmarkHistory(_ runs: [BenchmarkRun], for id: UUID) throws {
+        let files = FileManager.default
+        let path = benchmarkURL(id, in: benchmarkDirectory)
+        if !runs.isEmpty {
+            try files.createDirectory(at: benchmarkDirectory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(runs).write(to: path, options: .atomic)
+        } else if files.fileExists(atPath: path.path) {
+            try files.removeItem(at: path)
+        }
+        let legacy = benchmarkURL(id, in: legacyBenchmarkDirectory)
+        if files.fileExists(atPath: legacy.path) { try files.removeItem(at: legacy) }
     }
 }
 
@@ -124,9 +185,16 @@ public enum VulkanFrameCapture {
     }
 
     public static func frames(at url: URL, pid: Int32, from start: Date, to end: Date) -> [Double] {
-        guard let data = try? Data(contentsOf: url), data.count <= 17 * 1024 * 1024 else { return [] }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        let tailSize: UInt64 = 16 * 1024 * 1024
+        guard let size = try? handle.seekToEnd() else { return [] }
+        let offset = size > tailSize ? size - tailSize : 0
+        do { try handle.seek(toOffset: offset) } catch { return [] }
+        guard let data = try? handle.read(upToCount: Int(tailSize)) else { return [] }
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n").dropFirst(offset == 0 ? 0 : 1)
         var streams: [UInt64: [Double]] = [:]
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+        for line in lines {
             let fields = line.split(separator: " ")
             guard fields.count >= 5, fields[0] == "WINLIFT_RAW_V1", Int32(fields[1]) == pid,
                   let stream = UInt64(fields[2]), let epoch = Double(fields[3]),

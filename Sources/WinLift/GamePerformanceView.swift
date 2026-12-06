@@ -100,6 +100,7 @@ struct GamePerformanceView: View {
                 Toggle(AppLanguage.text("Vulkan 自动调度", "Vulkan Adaptive Pacing"), isOn: fields.adaptive).disabled(!model.adaptiveAvailable)
                 Toggle(AppLanguage.text("Vulkan 逐帧记录", "Vulkan Frame Recording"), isOn: fields.settings.vulkanTiming).disabled(!model.adaptiveAvailable)
             }.controlSize(.small)
+            adaptiveOptions
             HStack(spacing: 18) {
                 Toggle("Metal HUD", isOn: fields.settings.metalHUD)
                 Toggle(AppLanguage.text("DXMT 空间升频", "DXMT Spatial Upscaling"), isOn: fields.settings.metalFX)
@@ -118,6 +119,30 @@ struct GamePerformanceView: View {
                 }
             }.font(.caption)
         }.disabled(!model.lowLatencyAvailable)
+    }
+
+    private var adaptiveOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 18) {
+                Picker(AppLanguage.text("最低目标帧率", "Minimum FPS Target"), selection: fields.settings.minimumFPS) {
+                    Text(AppLanguage.text("不设目标", "No Target")).tag(Optional<Int>.none)
+                    ForEach(GameSettings.frameRateTargets, id: \.self) { fps in
+                        Text("\(fps) FPS").tag(Optional(fps))
+                    }
+                }
+                Picker(AppLanguage.text("调度强度", "Pacing Intensity"), selection: Binding(
+                    get: { draft.settings.adaptiveIntensity ?? .standard },
+                    set: { draft.settings.adaptiveIntensity = $0 }
+                )) {
+                    ForEach(AdaptiveIntensity.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+            }
+            .disabled(!draft.adaptive || draft.lowLatency || !model.adaptiveAvailable)
+            Text(draft.lowLatency
+                 ? AppLanguage.text("低输入延迟已开启，自动调度只监测帧时间。", "Low Input Latency is on. Adaptive Pacing only monitors frame timing.")
+                 : AppLanguage.text("低于目标时撤掉 WinLift 的限帧并暂缓试调。低强度减少采样和试调频率，高强度更快响应。", "Below the target, WinLift removes its cap and pauses testing. Low samples and tests less often. High reacts sooner."))
+                .font(.caption).foregroundStyle(Theme.muted)
+        }
     }
 
     private var benchmark: some View {
@@ -201,7 +226,11 @@ struct GamePerformanceView: View {
 
     private var backendHelp: String {
         switch draft.settings.backend {
-        case .automatic: AppLanguage.text("沿用游戏与 Mach9 的默认选择。", "Use the game and Mach9 defaults.")
+        case .automatic:
+            model.automaticGraphics
+                ? AppLanguage.text("根据有效的启动参数和游戏图形依赖选择，无法确定时沿用引擎默认。", "Use launch arguments or graphics imports. Use the engine defaults when the API is unclear.")
+                : AppLanguage.text("运行设置中的自动选择已关闭，本游戏使用引擎默认。", "Auto-selection is off in Run Settings. This game uses the engine defaults.")
+        case .engineDefault: AppLanguage.text("由游戏及 Mach9 决定使用的后端。", "Let the game and Mach9 choose the backend.")
         case .direct3D9: AppLanguage.text("为使用 Direct3D 9 的游戏选用 mtld3d。", "Use mtld3d for Direct3D 9 games.")
         case .direct3D11: AppLanguage.text("使用 DXMT 并隐藏 DX12。游戏需支持 DX11。", "Use DXMT and hide DX12. The game must support DX11.")
         case .direct3D12: AppLanguage.text("开放 DX12。还需在支持的游戏中选择 DX12。", "Enable DX12 and select it in a game that supports it.")

@@ -106,7 +106,7 @@ public enum RuntimeProbe {
                 process.arguments = ["--version"]
                 let state = ProbeState()
                 do {
-                    let pump = try OutputPump { state.append(Data($0.utf8)) }
+                    let pump = try OutputPump { state.append($0) }
                     process.standardOutput = pump.pipe.fileHandleForWriting
                     process.standardError = pump.pipe.fileHandleForWriting
                     defer { pump.cancel() }

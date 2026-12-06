@@ -131,6 +131,38 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertTrue(reopened.executablePath.hasPrefix(moved.path + "/"))
     }
 
+    func testLocalizedWorkspaceRemapsDownloadedExecutablesAndPreservesDisplayNames() throws {
+        let files = FileManager.default
+        let root = temporary.appendingPathComponent("WinLift")
+        let oldDownloads = root.appendingPathComponent("下载")
+        let oldConfig = root.appendingPathComponent("配置")
+        for folder in [oldDownloads, oldConfig] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let name = "游戏安装器"
+        let old = oldDownloads.appendingPathComponent("\(name).exe")
+        try files.copyItem(at: fixture(), to: old)
+        let conflictingName = LibraryStore.safeDownloadName(name, isDirectory: false) + ".exe"
+        let prior = Data("existing download".utf8)
+        try prior.write(to: oldDownloads.appendingPathComponent(conflictingName))
+        let entry = AppEntry(name: name, executablePath: "下载/\(name).exe", architecture: .x64)
+        try JSONEncoder().encode([entry]).write(to: oldConfig.appendingPathComponent("library.json"))
+
+        let store = LibraryStore(root: root)
+        let legacy = temporary.appendingPathComponent("Legacy")
+        try store.prepareWorkspace(migratingFrom: legacy)
+        try store.prepareWorkspace(migratingFrom: legacy)
+        let migrated = try XCTUnwrap(store.load().first)
+        let target = URL(fileURLWithPath: migrated.executablePath)
+        XCTAssertEqual(migrated.name, name)
+        XCTAssertEqual(migrated.id, entry.id)
+        XCTAssertTrue(target.lastPathComponent.utf8.allSatisfy { $0 < 128 })
+        XCTAssertNotEqual(target.lastPathComponent, conflictingName)
+        XCTAssertEqual(try PEInspector.inspect(target).architecture, .x64)
+        XCTAssertEqual(try Data(contentsOf: store.downloadsDirectory.appendingPathComponent(conflictingName)), prior)
+        XCTAssertFalse(files.fileExists(atPath: oldDownloads.path))
+    }
+
     func testSteamWindowRequestUsesInstalledPrefixAndPreservesGameLaunch() throws {
         let store = LibraryStore(root: temporary.appendingPathComponent("data"))
         let prefix = store.bottleURL(for: UUID())

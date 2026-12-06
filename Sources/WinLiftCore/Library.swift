@@ -29,11 +29,11 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
 public struct LibraryStore: Sendable {
     public let root: URL
     public static var defaultRoot: URL { WorkspacePaths.root }
-    public var configurationDirectory: URL { root.appendingPathComponent("配置", isDirectory: true) }
-    public var downloadsDirectory: URL { root.appendingPathComponent("下载", isDirectory: true) }
-    public var bottlesDirectory: URL { root.appendingPathComponent("游戏数据", isDirectory: true) }
-    public var cacheDirectory: URL { root.appendingPathComponent("缓存", isDirectory: true) }
-    public var logsDirectory: URL { root.appendingPathComponent("日志", isDirectory: true) }
+    public var configurationDirectory: URL { root.appendingPathComponent("Config", isDirectory: true) }
+    public var downloadsDirectory: URL { root.appendingPathComponent("Downloads", isDirectory: true) }
+    public var bottlesDirectory: URL { root.appendingPathComponent("GameData", isDirectory: true) }
+    public var cacheDirectory: URL { root.appendingPathComponent("Cache", isDirectory: true) }
+    public var logsDirectory: URL { root.appendingPathComponent("Logs", isDirectory: true) }
     var libraryURL: URL { configurationDirectory.appendingPathComponent("library.json") }
 
     public init(root: URL = LibraryStore.defaultRoot) { self.root = root }
@@ -53,18 +53,33 @@ public struct LibraryStore: Sendable {
 
     func portablePath(_ path: String) -> String {
         guard path.hasPrefix("/") else { return path }
-        let base = root.standardizedFileURL.pathComponents
-        let source = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        if source.count > base.count, source.starts(with: base) { return source.dropFirst(base.count).joined(separator: "/") }
+        let source = path.split(separator: "/")
+        if !source.contains("..") {
+            for alias in [root, root.standardizedFileURL, root.resolvingSymlinksInPath()] {
+                let base = alias.path.split(separator: "/")
+                if source.count > base.count, source.starts(with: base) {
+                    return source.dropFirst(base.count).joined(separator: "/")
+                }
+            }
+        }
         guard let components = relativeComponents(URL(fileURLWithPath: path), in: root) else { return path }
         return components.joined(separator: "/")
     }
 
     func absolutePath(_ path: String) -> String {
-        guard !path.isEmpty, !path.hasPrefix("/") else { return path }
-        let parts = path.split(separator: "/")
-        guard !parts.contains("..") else { return path }
-        return root.appendingPathComponent(path).standardizedFileURL.path
+        let relative = path.hasPrefix("/") ? portablePath(path) : path
+        let parts = relative.split(separator: "/")
+        guard !relative.hasPrefix("/"), let first = parts.first, !parts.contains("..") else { return path }
+        let updated = Self.legacyDirectoryNames[String(first)] ?? String(first)
+        var components = [updated] + parts.dropFirst().map(String.init)
+        if updated == bottlesDirectory.lastPathComponent, components.count >= 3,
+           let id = WorkspacePaths.identifier(in: components[1]),
+           !FileManager.default.fileExists(atPath: bottlesDirectory.appendingPathComponent(components[1]).path) {
+            let bottle = bottleURL(for: id)
+            if FileManager.default.fileExists(atPath: bottle.path) { components[1] = bottle.lastPathComponent }
+        }
+        return root.appendingPathComponent(components.joined(separator: "/"))
+            .standardizedFileURL.path
     }
 
     func relativeComponents(_ location: URL, in directory: URL) -> [String]? {
@@ -85,10 +100,15 @@ public struct LibraryStore: Sendable {
     public func importExecutable(_ url: URL, includingFolder: Bool = false) throws -> AppEntry {
         let entry = try makeEntry(for: url)
         let executable = URL(fileURLWithPath: entry.executablePath)
-        if relativeComponents(executable, in: root) != nil { return entry }
-
         let files = FileManager.default
         let source = includingFolder ? executable.deletingLastPathComponent() : executable
+        let base = includingFolder ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
+        let name = Self.safeDownloadName(base, isDirectory: includingFolder)
+        let filename = includingFolder ? name : "\(name).exe"
+        if let existing = relativeComponents(executable, in: root),
+           includingFolder || existing.count != 2 || existing.first != downloadsDirectory.lastPathComponent
+                || filename == executable.lastPathComponent { return entry }
+
         let home = files.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
         let broadFolders = [home] + ["Desktop", "Documents", "Downloads"].map { home.appendingPathComponent($0) }
         if includingFolder && (relativeComponents(root, in: source) != nil || source.path == "/"
@@ -96,18 +116,19 @@ public struct LibraryStore: Sendable {
             throw WinLiftError.invalidExecutable(AppLanguage.text("请选择具体的游戏文件夹。", "Choose the game's own folder."))
         }
         try files.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
-        var destination = downloadsDirectory.appendingPathComponent(source.lastPathComponent, isDirectory: includingFolder)
+        var destination = downloadsDirectory.appendingPathComponent(filename, isDirectory: includingFolder)
         var number = 2
         while files.fileExists(atPath: destination.path) {
             if !includingFolder, files.contentsEqual(atPath: source.path, andPath: destination.path) {
-                return try makeEntry(for: destination)
+                var imported = entry
+                imported.executablePath = destination.path
+                return imported
             }
-            let name = includingFolder ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
             destination = downloadsDirectory.appendingPathComponent("\(name) \(number)", isDirectory: includingFolder)
-            if !includingFolder { destination.appendPathExtension(source.pathExtension) }
+            if !includingFolder { destination.appendPathExtension("exe") }
             number += 1
         }
-        let staging = downloadsDirectory.appendingPathComponent(".导入-\(entry.id.uuidString)")
+        let staging = downloadsDirectory.appendingPathComponent(".import-\(entry.id.uuidString)")
         defer { try? files.removeItem(at: staging) }
         try files.copyItem(at: source, to: staging)
         try files.moveItem(at: staging, to: destination)
@@ -116,10 +137,15 @@ public struct LibraryStore: Sendable {
         return imported
     }
 
+    static func safeDownloadName(_ name: String, isDirectory: Bool) -> String {
+        String(WorkspacePaths.asciiName(name, fallback: isDirectory ? "Game" : "Setup").prefix(120))
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    }
+
     public func bottleURL(for id: UUID, name: String? = nil) -> URL {
         let files = FileManager.default
         let directories = (try? files.contentsOfDirectory(at: bottlesDirectory, includingPropertiesForKeys: nil)) ?? []
-        if let existing = directories.first(where: { UUID(uuidString: String($0.lastPathComponent.suffix(36))) == id }) {
+        if let existing = directories.first(where: { WorkspacePaths.identifier(in: $0.lastPathComponent) == id }) {
             return existing
         }
         return bottlesDirectory.appendingPathComponent(WorkspacePaths.namedFolder(name ?? "", id: id), isDirectory: true)
@@ -127,7 +153,7 @@ public struct LibraryStore: Sendable {
 
     public func initializedBottle(containing executable: URL) -> URL? {
         guard let relativePath = relativeComponents(executable, in: bottlesDirectory),
-              relativePath.count >= 3, UUID(uuidString: String(relativePath[0].suffix(36))) != nil,
+              relativePath.count >= 3, WorkspacePaths.identifier(in: relativePath[0]) != nil,
               relativePath[1] == "drive_c" else { return nil }
         let prefix = bottlesDirectory.resolvingSymlinksInPath().appendingPathComponent(relativePath[0], isDirectory: true)
         return isBottleReady(prefix) ? prefix : nil
@@ -140,7 +166,7 @@ public struct LibraryStore: Sendable {
     }
 
     public func logURL(for id: UUID) -> URL {
-        logsDirectory.appendingPathComponent("\(id.uuidString).log")
+        mostRecentDiagnosticLog(for: id) ?? logsDirectory.appendingPathComponent("\(id.uuidString).log")
     }
 }
 

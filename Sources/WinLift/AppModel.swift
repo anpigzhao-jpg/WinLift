@@ -22,20 +22,6 @@ enum LibrarySection: String, CaseIterable, Identifiable {
     }
 }
 
-enum GraphicsTarget: String, CaseIterable, Identifiable {
-    case directX12 = "DirectX 12", directX11 = "DirectX 11", vulkan = "Vulkan", general = "普通应用"
-    var id: String { rawValue }
-    var title: String { self == .general ? AppLanguage.text("普通应用", "General Apps") : rawValue }
-    var recommendation: String {
-        switch self {
-        case .directX12: return AppLanguage.text("内置 Wine 使用 vkd3d-proton。具体游戏的兼容性取决于它使用的特性。", "Bundled Wine uses vkd3d-proton. Compatibility depends on the features each game uses.")
-        case .directX11: return AppLanguage.text("内置 Wine 使用 DXMT。", "Bundled Wine uses DXMT.")
-        case .vulkan: return AppLanguage.text("内置 Wine 通过 KosmicKrisp 将 Vulkan 转为 Metal。", "Bundled Wine uses KosmicKrisp to translate Vulkan to Metal.")
-        case .general: return AppLanguage.text("轻量 Windows 工具可先尝试 Wine；缺失的运行库需要在对应环境中安装。", "Try Wine for lightweight Windows utilities. Install any required libraries in the app's environment.")
-        }
-    }
-}
-
 enum AppRunState {
     case preparing, initializing, running, handedToSteam, finished, stopping, stopped, launchFailed
     case exited(Int32)
@@ -128,12 +114,15 @@ final class AppModel: ObservableObject {
     @Published var autoLaunch: Bool {
         didSet { persistSettings() }
     }
-    @Published var graphicsTarget: GraphicsTarget {
+    @Published var automaticGraphics: Bool {
         didSet { persistSettings() }
     }
 
     let store: LibraryStore
     private let launcher: WineLauncher
+    private var applicationDiagnostics: DiagnosticRun?
+    private var diagnosticMaintenance: DispatchSourceTimer?
+    private var runFolders: [UUID: URL] = [:]
     private var workspaceReady = false
     private var outputBuffer: OutputBuffer!
     private var processIDs: [UUID: Int32] = [:]
@@ -167,7 +156,7 @@ final class AppModel: ObservableObject {
         customPath = settings.customPath
         bottle = settings.bottle
         autoLaunch = settings.autoLaunch
-        graphicsTarget = GraphicsTarget(rawValue: settings.graphicsTarget) ?? .directX12
+        automaticGraphics = settings.automaticGraphics ?? true
         entries = savedEntries
         workspaceReady = workspaceError == nil
         if let workspaceError {
@@ -176,7 +165,15 @@ final class AppModel: ObservableObject {
         }
         refreshRuntimes()
         persistSettings()
-        outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output) }
+        if workspaceReady {
+            applicationDiagnostics = try? library.startDiagnosticRun()
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now(), repeating: .seconds(3600), leeway: .seconds(60))
+            timer.setEventHandler { library.cleanExpiredDiagnostics() }
+            diagnosticMaintenance = timer
+            timer.resume()
+        }
+        outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output, archive: false) }
     }
 
     var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
@@ -299,6 +296,8 @@ final class AppModel: ObservableObject {
         processIDs.removeValue(forKey: entry.id)
         states[entry.id] = .preparing
         appendLog(AppLanguage.text("\(entry.name) · 使用 \(runtime.name)\(runtime.kind == .crossOver ? " / " + bottle : "")", "\(entry.name) · Using \(runtime.name)\(runtime.kind == .crossOver ? " / " + bottle : "")"))
+        let diagnostics = try? store.startDiagnosticRun(for: entry, runtime: runtime)
+        runFolders[entry.id] = diagnostics?.directory
         do {
             let buffer = outputBuffer!
             if entry.steamGame != nil, steamMonitors[entry.id] == nil, adaptiveAvailable,
@@ -306,12 +305,14 @@ final class AppModel: ObservableObject {
                 steamMonitors[entry.id] = try SteamAdaptiveMonitor(entry: entry, runtime: runtime, store: store) { [weak self] in
                     Task { @MainActor in self?.steamMonitors.removeValue(forKey: entry.id) }
                 } report: { [weak self] snapshot in
+                    diagnostics?.record(snapshot)
                     Task { @MainActor in self?.performance[entry.id] = snapshot }
                 }
             }
             let profile = PerformanceConfiguration(entry: entry)
             let engine = WorkspacePaths.engineKey(for: runtime)
             try launcher.launch(entry: entry, runtime: runtime, crossOverBottle: runtime.kind == .crossOver ? bottle : nil,
+                                diagnostics: diagnostics,
                                 onPerformance: { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     self?.performance[entry.id] = snapshot
@@ -330,6 +331,7 @@ final class AppModel: ObservableObject {
             }
             if entry.isSteamClient { runningSteamRuntime[entry.id] = runtime }
         } catch {
+            diagnostics?.record(error.localizedDescription + "\n")
             states[entry.id] = .launchFailed
             errorMessage = error.localizedDescription
             appendLog("\(entry.name) · \(error.localizedDescription)")
@@ -437,7 +439,8 @@ final class AppModel: ObservableObject {
         }
         let pid = entry.steamGame == nil ? processIDs[entry.id] : nil
         let store = self.store
-        let raw = store.frameCaptureURL(for: entry.id)
+        let runFolder = runFolders[entry.id]
+        let raw = runFolder?.appendingPathComponent("frames.log") ?? store.frameCaptureURL(for: entry.id)
         benchmarkID = entry.id
         benchmarkStatus = .countdown
         benchmarkTask = Task {
@@ -447,8 +450,10 @@ final class AppModel: ObservableObject {
                     try MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: pid)
                 }.value
                 try await Task.sleep(for: .seconds(3))
-                try VulkanFrameCapture.start(at: raw)
-                defer { try? FileManager.default.removeItem(at: raw) }
+                if runFolder == nil || !FileManager.default.fileExists(atPath: raw.path) {
+                    try VulkanFrameCapture.start(at: raw)
+                }
+                defer { if runFolder == nil { try? FileManager.default.removeItem(at: raw) } }
                 let start = Date()
                 benchmarkStatus = .recording(seconds)
                 try await Task.sleep(for: .seconds(seconds))
@@ -465,6 +470,10 @@ final class AppModel: ObservableObject {
                 let run = BenchmarkRun(scene: scene, condition: condition, engine: engine, configuration: configuration,
                                        duration: seconds, inputMilliseconds: input, metrics: metrics)
                 benchmarkHistory[entry.id] = try store.appendBenchmark(run, for: entry.id)
+                if let runFolder {
+                    let file = runFolder.appendingPathComponent("benchmark-\(run.id.uuidString).json")
+                    try? JSONEncoder().encode(run).write(to: file, options: .atomic)
+                }
                 benchmarkStatus = .saved
             } catch is CancellationError {
                 benchmarkStatus = .canceled
@@ -486,6 +495,7 @@ final class AppModel: ObservableObject {
         steamMonitors[entry.id]?.stop()
         processIDs.removeValue(forKey: entry.id)
         launchProfiles.removeValue(forKey: entry.id)
+        runFolders.removeValue(forKey: entry.id)
         saveSettings(for: entry)
     }
 
@@ -561,20 +571,28 @@ final class AppModel: ObservableObject {
         settings.customPath = customPath
         settings.bottle = bottle
         settings.autoLaunch = autoLaunch
-        settings.graphicsTarget = graphicsTarget.rawValue
+        settings.automaticGraphics = automaticGraphics
         do { try store.saveSettings(settings) }
         catch { errorMessage = error.localizedDescription }
     }
 
     private func saveSettings(for entry: AppEntry) {
-        do {
-            try store.save(entries)
-            if let runtime { try launcher.refreshSteamRules(for: entry, runtime: runtime) }
-        } catch { errorMessage = AppLanguage.text("保存游戏设置失败：\(error.localizedDescription)", "Could not save game settings (\(error.localizedDescription)).") }
+        do { try store.save(entries) }
+        catch {
+            errorMessage = AppLanguage.text("保存游戏设置失败：\(error.localizedDescription)", "Could not save game settings (\(error.localizedDescription)).")
+            return
+        }
+        if entry.steamGame != nil, let runtime {
+            Task {
+                do { try await launcher.refreshSteamRules(for: entry, runtime: runtime) }
+                catch { errorMessage = AppLanguage.text("更新 Steam 图形规则失败：\(error.localizedDescription)", "Could not refresh Steam graphics rules (\(error.localizedDescription)).") }
+            }
+        }
     }
 
-    private func appendLog(_ message: String) {
+    private func appendLog(_ message: String, archive: Bool = true) {
         let stamp = logClock.string(from: Date())
+        if archive { applicationDiagnostics?.record("[\(stamp)] \(message)\n") }
         let lines = message.split(separator: "\n", omittingEmptySubsequences: true)
         logs.append(contentsOf: lines.suffix(400).map { "[\(stamp)] \($0.prefix(2048))" })
         if logs.count > 400 { logs.removeFirst(logs.count - 400) }

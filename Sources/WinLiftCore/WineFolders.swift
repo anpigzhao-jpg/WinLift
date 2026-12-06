@@ -24,12 +24,24 @@ extension LibraryStore {
                   profile.lastPathComponent != "Public" else { continue }
             try linkDownloads(in: profile)
             let temp = profile.appendingPathComponent("AppData/Local/Temp")
-            let cache = cacheDirectory.appendingPathComponent("Windows临时文件")
-                .appendingPathComponent(prefix.lastPathComponent).appendingPathComponent(profile.lastPathComponent)
+            let suffix = "\(prefix.lastPathComponent)/\(profile.lastPathComponent)"
+            let cache = cacheDirectory.appendingPathComponent("WindowsTemp/\(suffix)")
             let link = relativeLink(from: temp.deletingLastPathComponent(), to: cache)
             if let existing = try? files.destinationOfSymbolicLink(atPath: temp.path) {
-                if existing == link { try files.createDirectory(at: cache, withIntermediateDirectories: true) }
-                continue
+                if existing == link {
+                    try files.createDirectory(at: cache, withIntermediateDirectories: true)
+                    continue
+                }
+                let parts = existing.split(separator: "/")
+                guard parts.count >= 2,
+                      let id = WorkspacePaths.identifier(in: prefix.lastPathComponent),
+                      WorkspacePaths.identifier(in: String(parts[parts.count - 2])) == id else { continue }
+                let previousSuffix = parts.suffix(2).joined(separator: "/")
+                let priorTargets = ["缓存/Windows临时文件", "Cache/WindowsTemp"].map {
+                    root.appendingPathComponent("\($0)/\(previousSuffix)")
+                }
+                guard priorTargets.contains(where: { existing == relativeLink(from: temp.deletingLastPathComponent(), to: $0) }) else { continue }
+                try files.removeItem(at: temp)
             }
             try files.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
             if files.fileExists(atPath: temp.path) {
@@ -47,7 +59,8 @@ extension LibraryStore {
         let downloads = profile.appendingPathComponent("Downloads")
         if let destination = try? files.destinationOfSymbolicLink(atPath: downloads.path) {
             let hostDownloads = files.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path
-            guard destination == hostDownloads else { return }
+            let legacyLink = relativeLink(from: profile, to: root.appendingPathComponent("下载"))
+            guard destination == hostDownloads || destination == legacyLink else { return }
             try files.removeItem(at: downloads)
         } else if files.fileExists(atPath: downloads.path) { return }
         try files.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)

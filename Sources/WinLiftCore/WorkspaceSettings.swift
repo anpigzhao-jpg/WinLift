@@ -6,7 +6,7 @@ public struct WorkspaceSettings: Codable, Sendable {
     public var customPath: String = ""
     public var bottle: String = ""
     public var autoLaunch: Bool = true
-    public var graphicsTarget: String = ""
+    public var automaticGraphics: Bool?
 
     public init() {}
 }
@@ -27,7 +27,6 @@ extension LibraryStore {
         settings.customPath = legacy.string(forKey: "customPath") ?? ""
         settings.bottle = legacy.string(forKey: "bottle") ?? ""
         settings.autoLaunch = legacy.object(forKey: "autoLaunch") as? Bool ?? true
-        settings.graphicsTarget = legacy.string(forKey: "graphicsTarget") ?? ""
         return settings
     }
 

@@ -47,7 +47,7 @@ The included fonts are redistributable alternatives. Wine can use an original fo
 
 ### Build from source
 
-Install the macOS Command Line Tools with Swift 5.9 or later. Run the command below, or double-click `Build.command` to build and reveal the result in Finder under `dist/本机版`.
+Install the macOS Command Line Tools with Swift 5.9 or later. Run the command below, or double-click `Build.command` to build and reveal the result in Finder under `dist/Local`.
 
 ```sh
 ./scripts/build-macos.sh --arch native
@@ -72,18 +72,26 @@ Choose **Language** in the menu bar or **Interface Language** in Run Settings to
 3. Open Performance on a game card and save a profile. Restart Steam through WinLift once after an upgrade to pick up the rule file. Later changes apply the next time the game starts.
 4. For a baseline, choose the profile without automatic frame pacing, save it, and relaunch the game. Use the same route, quality settings, resolution, and refresh rate. Record three runs per profile and compare cold and warm caches separately.
 
+With Vulkan Adaptive Pacing enabled, choose a Minimum FPS Target and Pacing Intensity in the game's Performance settings. WinLift keeps its caps at or above the target, releases its cap during sustained dips, and resumes testing after recovery. Low intensity samples and tests less often. The target guides WinLift's frame pacing. The frame rate the game can reach still depends on the hardware and in-game settings.
+
+With bundled Mach9, **Run Settings → Apple Silicon Graphics** can auto-select a backend for each game. WinLift checks the launch arguments entered in WinLift and then the Windows executable's graphics imports. Games with unclear or conflicting information use the engine defaults. A game's manual setting in **Performance** takes priority. Diagnostics records the selected profile and the information used on launch.
+
 ### Files and caches
 
 | Location | Contents |
 | --- | --- |
 | `WinLift/WinLift.app` | Launcher and bundled Wine engine |
-| `WinLift/配置/` | Settings, library, benchmark history, and per-game profiles |
-| `WinLift/下载/` | Imported installers, standalone EXEs, and portable game folders |
-| `WinLift/游戏数据/` | Wine bottles named by app and ID, including installed files and saves |
-| `WinLift/缓存/` | Per-app rendering caches and Windows temporary files |
-| `WinLift/日志/` | Launch logs |
+| `WinLift/Config/` | Settings, library, benchmark history, and per-game profiles |
+| `WinLift/Downloads/` | Imported installers, standalone EXEs, and portable game folders |
+| `WinLift/GameData/` | Wine bottles named by app and ID, including installed files and saves |
+| `WinLift/Cache/` | Per-app rendering caches and Windows temporary files |
+| `WinLift/Logs/` | Per-launch output, captured performance data, and benchmark history |
+
+Use **Diagnostics → Open Logs Folder** to browse the archives. The live view shows the last 400 lines. WinLift checks for expired diagnostics at startup and hourly while open, removing records older than 30 days once they are no longer in use.
 
 Open **WinLift Folder** from the sidebar. Use **File → Add Game Folder** to bring in a portable game together with its DLLs and assets. Close Windows apps before moving the entire WinLift folder or clearing caches. Steam games use their shared Steam bottle. Existing custom Windows folder mappings retain their original targets.
+
+WinLift uses ASCII names for its own folders and newly imported standalone EXEs. The library retains the original display name. Portable games retain the names of the files inside their folder. When upgrading a workspace with localized folder names, quit Steam and any other Windows programs before opening the new version so WinLift can migrate the folder names and keep the Windows Downloads and Temp links working.
 
 ### Validation and license
 
@@ -138,7 +146,7 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 
 ### 从源码构建
 
-安装 macOS Command Line Tools（Swift 5.9 或更新版本），在项目目录运行以下命令。也可以双击 `Build.command`，在 Finder 中打开 `dist/本机版` 的构建结果。
+安装 macOS Command Line Tools（Swift 5.9 或更新版本），在项目目录运行以下命令。也可以双击 `Build.command`，在 Finder 中打开 `dist/Local` 的构建结果。
 
 ```sh
 ./scripts/build-macos.sh --arch native
@@ -163,18 +171,26 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 3. 打开游戏卡片上的「性能」，保存所需配置。升级后首次使用 Steam 游戏规则时，从 WinLift 重启 Steam。规则随后在游戏下次启动时生效。
 4. 要对比设置，先用「设为无调度基线」，保存并重新启动游戏。固定相同路线、画质、分辨率和刷新率，每套配置录三轮，冷缓存与热缓存分别比较。
 
+开启「Vulkan 自动调度」后，可以在各游戏的「性能」里设置最低目标帧率和调度强度。WinLift 的限帧上限会至少达到设定值，持续低于目标时会撤掉限帧，恢复后再继续试调。低强度减少采样和试调频率。游戏实际能达到的帧率仍取决于硬件和游戏内设置。
+
+使用内置 Mach9 时，可在「运行设置 → Apple 芯片图形方案」启用按游戏自动选择。WinLift 先检查在软件里填写的启动参数，再看 Windows 程序的图形依赖。信息不明确或有冲突时沿用引擎默认。「性能」里为单款游戏选择的后端优先。每次启动都会在「诊断」记录使用的方案和依据。
+
 #### 文件和缓存
 
 | 位置 | 内容 |
 | --- | --- |
 | `WinLift/WinLift.app` | 启动器和内置 Wine 引擎 |
-| `WinLift/配置/` | 设置、启动栏、游戏配置和基准历史 |
-| `WinLift/下载/` | 导入的安装器、独立 EXE 和免安装游戏文件夹 |
-| `WinLift/游戏数据/` | 按程序名和编号存放的 Wine 容器、安装文件和存档 |
-| `WinLift/缓存/` | 按程序存放的渲染缓存和 Windows 临时文件 |
-| `WinLift/日志/` | 启动日志 |
+| `WinLift/Config/` | 设置、启动栏、游戏配置和基准历史 |
+| `WinLift/Downloads/` | 导入的安装器、独立 EXE 和免安装游戏文件夹 |
+| `WinLift/GameData/` | 按程序名和编号存放的 Wine 容器、安装文件和存档 |
+| `WinLift/Cache/` | 按程序存放的渲染缓存和 Windows 临时文件 |
+| `WinLift/Logs/` | 每次运行的完整输出、采集的性能数据和基准历史 |
+
+从「诊断 → 打开日志文件夹」可查看归档。页面预览最近 400 行。WinLift 启动时及运行中每小时检查一次，清理已经闲置且超过 30 天的诊断记录。
 
 从侧栏可打开「WinLift 主文件夹」。带 DLL 和资源的免安装游戏用「文件 → 添加游戏文件夹」导入。关闭 Windows 程序后，可以移动整个 WinLift 文件夹或清理缓存。Steam 游戏使用同一个 Steam 容器。已有的自定义 Windows 文件夹映射保留原指向。
+
+WinLift 的工作目录使用英文磁盘名。新导入的独立 EXE 会以 ASCII 文件名收进 Downloads，卡片保留原名称。便携游戏文件夹里的文件保留原名。升级带中文工作目录的旧版时，先退出 Steam 和 Windows 程序，再打开新版迁移目录及 Windows 的 Downloads 和 Temp 链接。
 
 ### 验证与许可证
 

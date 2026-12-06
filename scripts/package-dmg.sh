@@ -19,7 +19,7 @@ STAGE="$(mktemp -d "$(dirname "$OUTPUT")/.dmg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 PAYLOAD="$STAGE/payload"
 FOLDER="$PAYLOAD/WinLift"
-mkdir -p "$FOLDER/配置" "$FOLDER/下载" "$FOLDER/游戏数据" "$FOLDER/缓存" "$FOLDER/日志"
+mkdir -p "$FOLDER/Config" "$FOLDER/Downloads" "$FOLDER/GameData" "$FOLDER/Cache" "$FOLDER/Logs"
 touch "$FOLDER/.winlift-workspace"
 ditto "$APP" "$FOLDER/WinLift.app"
 ln -s /Applications "$PAYLOAD/Applications"

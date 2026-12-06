@@ -1,14 +1,15 @@
 import Foundation
 
 public enum GraphicsBackend: String, Codable, CaseIterable, Sendable {
-    case automatic, direct3D9, direct3D11, direct3D12, vulkan, wineD3D
+    case automatic, engineDefault, direct3D9, direct3D11, direct3D12, vulkan, wineD3D
 
     public var title: String {
         switch self {
-        case .automatic: AppLanguage.text("游戏默认", "Game Default")
+        case .automatic: AppLanguage.text("按游戏自动选择", "Auto-select for Each Game")
+        case .engineDefault: AppLanguage.text("引擎默认", "Engine Default")
         case .direct3D9: "DX9 / mtld3d"
         case .direct3D11: "DX11 / DXMT"
-        case .direct3D12: AppLanguage.text("启用 DX12", "Enable DX12")
+        case .direct3D12: "DX12 / vkd3d-proton"
         case .vulkan: "Vulkan / KosmicKrisp"
         case .wineD3D: AppLanguage.text("WineD3D 兼容", "WineD3D Compatibility")
         }
@@ -39,7 +40,23 @@ public enum FrameQueue: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum AdaptiveIntensity: String, Codable, CaseIterable, Sendable {
+    case low, standard, high
+
+    public var title: String {
+        switch self {
+        case .low: AppLanguage.text("低", "Low")
+        case .standard: AppLanguage.text("标准", "Standard")
+        case .high: AppLanguage.text("高", "High")
+        }
+    }
+
+    var sampleSeconds: Int { self == .low ? 2 : 1 }
+}
+
 public struct GameSettings: Codable, Equatable, Sendable {
+    public static let frameRateTargets = [30, 40, 45, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240]
+
     public var backend: GraphicsBackend = .automatic
     public var mouse: MouseInput = .automatic
     public var queue: FrameQueue = .automatic
@@ -49,8 +66,16 @@ public struct GameSettings: Codable, Equatable, Sendable {
     public var backendDiagnostics: Bool = false
     public var vulkanTiming: Bool = false
     public var launchArguments = ""
+    public var minimumFPS: Int?
+    public var adaptiveIntensity: AdaptiveIntensity?
 
     public init() {}
+
+    var frameRateTarget: Int? {
+        minimumFPS.flatMap { (30...240).contains($0) ? $0 : nil }
+    }
+
+    var pacingIntensity: AdaptiveIntensity { adaptiveIntensity ?? .standard }
 
     var arguments: [String] {
         launchArguments.split(whereSeparator: \.isNewline).map {
@@ -71,17 +96,26 @@ public struct PerformanceConfiguration: Codable, Equatable, Sendable {
     }
 
     public var usesTwoFrames: Bool { settings.queue == .two || (lowLatency && settings.queue == .automatic) }
+
+    func usesTwoFrames(with graphics: GraphicsPlan) -> Bool {
+        usesTwoFrames && (settings.queue == .two || graphics.backend == .direct3D12 || graphics.backend == .engineDefault)
+    }
 }
 
 enum GameRules {
+    private static let steamRulesLock = NSLock()
+
     static func file(for prefix: URL, store: LibraryStore) -> URL {
-        store.configurationDirectory.appendingPathComponent("引擎规则", isDirectory: true)
+        store.configurationDirectory.appendingPathComponent("EngineRules", isDirectory: true)
             .appendingPathComponent(prefix.lastPathComponent + ".rules")
     }
 
     static func writeSteamRules(prefix: URL, store: LibraryStore, runtime: WineRuntime,
-                                replacing entry: AppEntry? = nil) throws -> URL {
+                                replacing entry: AppEntry? = nil, runFolders: [UUID: URL] = [:]) throws -> URL {
+        steamRulesLock.lock()
+        defer { steamRulesLock.unlock() }
         let url = file(for: prefix, store: store)
+        let automatic = (try? store.loadSettings().automaticGraphics) ?? true
         var entries = try store.load()
         if let entry {
             entries.removeAll { $0.id == entry.id }
@@ -91,28 +125,24 @@ enum GameRules {
         for game in entries where game.steamGame != nil {
             let client = URL(fileURLWithPath: game.executablePath)
             guard store.initializedBottle(containing: client)?.path == prefix.path else { continue }
-            lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store)
+            let graphics = GraphicsPlan.resolve(game, enabled: automatic)
+            let folder = runFolders[game.id].flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+            lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store, graphics: graphics, runFolder: folder)
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(lines.joined(separator: "\n").utf8).write(to: url, options: .atomic)
         return url
     }
 
-    static func ruleLines(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore) -> [String] {
+    static func ruleLines(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore,
+                          graphics: GraphicsPlan, runFolder: URL? = nil) -> [String] {
         let name = URL(fileURLWithPath: entry.executablePath).lastPathComponent
         guard !name.isEmpty, name != "*", !name.lowercased().hasPrefix("steam:") else { return [] }
         let matcher = entry.steamGame.map { "steam:\($0.appID)" } ?? name
         let selector = "exe=\(escaped(matcher))"
         let config = PerformanceConfiguration(entry: entry)
         let settings = config.settings
-        var switches: [String] = []
-        switch settings.backend {
-        case .automatic, .vulkan: break
-        case .direct3D9: switches.append("d3d9=mtld3d")
-        case .direct3D11: switches += ["dxgi=dxmt", "dll_overrides=d3d12,d3d12core="]
-        case .direct3D12: switches += ["dxgi=dxmt", "dll_overrides=d3d12,d3d12core=default"]
-        case .wineD3D: switches += ["d3d9=wined3d", "dxgi=wined3d"]
-        }
+        var switches = graphics.switches
         switch settings.mouse {
         case .automatic: break
         case .gameController: switches.append("gcmouse=true")
@@ -123,13 +153,15 @@ enum GameRules {
         var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
         if (name.lowercased() != "steam.exe" || entry.steamGame != nil),
            (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
-            options["WINLIFT_FRAME_RAW_PATH"] = store.frameCaptureURL(for: entry.id).path
+            options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
+                ?? store.frameCaptureURL(for: entry.id)).path
             if entry.steamGame != nil {
                 options["VK_ADD_LAYER_PATH"] = layer.path
                 options["VK_INSTANCE_LAYERS"] = AdaptiveSession.layerName
                 options["WINLIFT_FRAME_LIVE_PATH"] = store.liveFrameURL(for: entry.id).path
                 if config.adaptive && !config.lowLatency {
                     options["WINLIFT_FRAME_CONTROL"] = store.liveControlURL(for: entry.id).path
+                    options["WINLIFT_FRAME_SAMPLE_SECONDS"] = String(settings.pacingIntensity.sampleSeconds)
                 }
             }
         }
@@ -139,9 +171,8 @@ enum GameRules {
         if settings.backendDiagnostics {
             options["VKD3D_DEBUG"] = "info"
             options["DXMT_LOG_LEVEL"] = "info"
-            let diagnostics = WorkspacePaths.renderingCache(for: entry, runtime: runtime, root: store.root)
-                .appendingPathComponent("Backend", isDirectory: true)
-            if (try? FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: true)) != nil {
+            if let diagnostics = runFolder?.appendingPathComponent("Backend", isDirectory: true),
+               (try? FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: true)) != nil {
                 options["DXMT_LOG_PATH"] = diagnostics.path
                 options["VKD3D_LOG_FILE"] = WinePaths.windowsPath(diagnostics.appendingPathComponent("vkd3d.log"), prefix: prefix)
             }
@@ -150,12 +181,13 @@ enum GameRules {
             options["DXMT_METALFX_SPATIAL_SWAPCHAIN"] = "1"
             options["DXMT_CONFIG"] = "d3d11.metalSpatialUpscaleFactor=1.25;"
         }
-        if config.usesTwoFrames && (name.lowercased() != "steam.exe" || entry.steamGame != nil) {
+        let twoFrames = config.usesTwoFrames(with: graphics)
+        if twoFrames && (name.lowercased() != "steam.exe" || entry.steamGame != nil) {
             options["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = "2"
         }
         var lines = switches.isEmpty ? [] : [[selector] + switches].map { $0.joined(separator: ";") }
         lines += options.sorted { $0.key < $1.key }.map { "\(selector);env=\($0.key)=\(escaped($0.value))" }
-        if entry.steamGame != nil && !config.usesTwoFrames {
+        if entry.steamGame != nil && !twoFrames {
             lines.append("\(selector);env=VKD3D_SWAPCHAIN_LATENCY_FRAMES")
         }
         return lines

@@ -10,7 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_STREAMS = 8, MAX_SAMPLES = 320 };
+enum { MAX_STREAMS = 8, MAX_SAMPLES = 320, MIN_CAP = 30, MAX_CAP = 240 };
 static const uint64_t second = UINT64_C(1000000000);
 
 typedef struct Instance {
@@ -24,7 +24,7 @@ typedef struct Instance {
 
 typedef struct Stream {
     VkSwapchainKHR swapchain;
-    uint64_t id, lastPresent, windowStart, lastRead;
+    uint64_t id, lastPresent, windowStart, lastRead, samplePeriod;
     unsigned cap, count;
     double samples[MAX_SAMPLES];
     uint64_t rawStart;
@@ -72,7 +72,14 @@ static Stream *streamFor(Device *device, VkSwapchainKHR swapchain, uint64_t now)
         if (!available && (!stream->swapchain || now - stream->lastPresent > 5 * second))
             available = stream;
     }
-    if (available) *available = (Stream){ .swapchain = swapchain, .id = ++nextStreamID };
+    if (available) {
+        const char *seconds = getenv("WINLIFT_FRAME_SAMPLE_SECONDS");
+        *available = (Stream){
+            .swapchain = swapchain,
+            .id = ++nextStreamID,
+            .samplePeriod = seconds && !strcmp(seconds, "2") ? 2 * second : second
+        };
+    }
     return available;
 }
 
@@ -86,7 +93,7 @@ static unsigned readCap(uint64_t streamID) {
     unsigned cap = 0;
     int fields = fscanf(file, "%ld %" SCNu64 " %u %" SCNu64, &pid, &id, &cap, &expires);
     fclose(file);
-    if (fields != 4 || pid != (long)getpid() || id != streamID || cap < 30 || cap > 144)
+    if (fields != 4 || pid != (long)getpid() || id != streamID || cap < MIN_CAP || cap > MAX_CAP)
         return 0;
     uint64_t now = (uint64_t)time(NULL);
     return expires > now && expires - now <= 10 ? cap : 0;
@@ -103,7 +110,7 @@ static void appendTelemetry(const char *key, const char *line, size_t size) {
     int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
     struct stat status;
-    if (!fstat(fd, &status) && S_ISREG(status.st_mode) && status.st_size < 16 * 1024 * 1024)
+    if (!fstat(fd, &status) && S_ISREG(status.st_mode))
         (void)write(fd, line, size);
     close(fd);
 }
@@ -134,9 +141,9 @@ static void recordPresent(Stream *stream, uint64_t now, char *line, size_t size,
     if (!stream->windowStart) stream->windowStart = now;
     uint64_t interval = now > previous ? now - previous : 0;
     if (getenv("WINLIFT_FRAME_RAW_PATH")) recordRaw(stream, now, previous ? interval : 0, raw, rawSize);
-    if (previous && interval >= 500000 && interval <= second / 4 && stream->count < MAX_SAMPLES)
+    if (previous && interval >= 500000 && interval <= second && stream->count < MAX_SAMPLES)
         stream->samples[stream->count++] = (double)interval / 1000000.0;
-    if (now - stream->windowStart < second) return;
+    if (now - stream->windowStart < stream->samplePeriod && stream->count < MAX_SAMPLES) return;
     if (stream->count >= 8) {
         double sum = 0;
         for (unsigned i = 0; i < stream->count; ++i) sum += stream->samples[i];
@@ -171,7 +178,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresen
     pthread_mutex_unlock(&lock);
     if (!next) return VK_ERROR_INITIALIZATION_FAILED;
 
-    if (deadline > now && deadline - now <= second / 30) {
+    if (deadline > now && deadline - now <= second / MIN_CAP) {
         struct timespec wait = { 0, (long)(deadline - now) };
         while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
     }

@@ -76,15 +76,20 @@ struct MainView: View {
                     }
                     .foregroundStyle(model.section == section ? Theme.accent : Color.secondary)
                     .padding(.horizontal, 13).padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(model.section == section ? Theme.accent.opacity(0.10) : .clear)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 4)
             }
             Spacer()
             Button { model.openFolder(model.store.root) } label: {
                 Label(AppLanguage.text("WinLift 主文件夹", "WinLift Folder"), systemImage: "folder")
                     .font(.system(size: 12, weight: .medium))
-            }.buttonStyle(.plain).padding(.horizontal, 24).padding(.bottom, 18)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 6)
             Rectangle().fill(Theme.line).frame(height: 1)
             Button { model.refreshRuntimes(); model.showSettings = true } label: {
                 HStack(spacing: 9) {
@@ -95,7 +100,9 @@ struct MainView: View {
                     }
                     Spacer()
                     Image(systemName: "slider.horizontal.3").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                }.padding(20)
+                }
+                .padding(20)
+                .contentShape(Rectangle())
             }.buttonStyle(.plain)
         }
         .frame(width: 194).background(Theme.panel)
@@ -118,7 +125,11 @@ struct MainView: View {
                     TextField(AppLanguage.text("搜索应用", "Search apps"), text: $model.search).textFieldStyle(.plain)
                 }.font(.system(size: 12)).padding(10).frame(width: 155)
                     .background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 8))
-                Button(action: model.chooseFiles) { Image(systemName: "plus").font(.system(size: 13, weight: .semibold)).padding(6) }
+                Button(action: model.chooseFiles) {
+                    Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
+                        .frame(minWidth: 24, minHeight: 24)
+                        .contentShape(Rectangle())
+                }
                     .buttonStyle(.bordered).help(AppLanguage.text("添加 EXE（⌘O）", "Add EXE (⌘O)"))
             }
         }.padding(.horizontal, 30).padding(.top, 34).padding(.bottom, 24)
@@ -132,7 +143,12 @@ struct MainView: View {
                     Text(AppLanguage.text("游戏性能", "Game Performance")).fontWeight(.medium)
                     Text(AppLanguage.text("在游戏卡片设置后端、低延迟与基准", "Set the backend, latency and benchmarks on the game card")).foregroundStyle(Theme.muted)
                     Spacer()
-                    Button(AppLanguage.text("配置", "Settings")) { model.showSettings = true }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                    Button { model.showSettings = true } label: {
+                        Text(AppLanguage.text("配置", "Settings"))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(Theme.accent)
                 }.font(.system(size: 11)).padding(13).background(Theme.panel)
                     .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 30)
             }
@@ -202,10 +218,11 @@ struct MainView: View {
     private var diagnostics: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label(AppLanguage.text("最近 400 行 · 仅保留在本次会话", "Last 400 lines from this session"), systemImage: "terminal").foregroundStyle(Theme.muted)
+                Label(AppLanguage.text("实时预览 · 最近 400 行", "Live Preview · Last 400 Lines"), systemImage: "terminal").foregroundStyle(Theme.muted)
                 Spacer()
-                Button(AppLanguage.text("复制日志", "Copy Logs"), action: model.copyLogs).disabled(model.logs.isEmpty)
-                Button(AppLanguage.text("清空", "Clear")) { model.logs.removeAll() }.disabled(model.logs.isEmpty)
+                Button(AppLanguage.text("打开日志文件夹", "Open Logs Folder")) { model.openFolder(model.store.logsDirectory) }
+                Button(AppLanguage.text("复制预览", "Copy Preview"), action: model.copyLogs).disabled(model.logs.isEmpty)
+                Button(AppLanguage.text("清空预览", "Clear Preview")) { model.logs.removeAll() }.disabled(model.logs.isEmpty)
             }.font(.system(size: 11))
             ScrollView {
                 Text(model.logs.isEmpty ? AppLanguage.text("尚无运行日志。添加并启动一个 EXE 后，日志会出现在这里。", "Launch an EXE to see its logs here.") : model.logs.joined(separator: "\n"))
@@ -213,7 +230,8 @@ struct MainView: View {
                     .foregroundStyle(Theme.muted).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
             }.background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 10))
-            Text(AppLanguage.text("进程已启动不代表游戏已完成加载；帧率和兼容性需要在实际程序中测试。", "Check compatibility and frame rate once the game has loaded."))
+            Text(AppLanguage.text("完整日志保存在 Logs。WinLift 会自动清理超过 30 天的诊断记录。",
+                                  "Full logs are saved in Logs. WinLift automatically removes diagnostics older than 30 days."))
                 .font(.system(size: 10)).foregroundStyle(Theme.muted)
         }.padding(.horizontal, 30).padding(.bottom, 22)
     }
@@ -327,6 +345,7 @@ private struct ApplicationCard: View {
         case .testing: AppLanguage.text("正在比较新上限", "Testing a New Frame Cap")
         case .tuned: AppLanguage.text("已验证并保存", "Verified and Saved")
         case .reverted: AppLanguage.text("已恢复原设置", "Previous Settings Restored")
+        case .belowTarget: AppLanguage.text("低于目标 · 轻量监测", "Below Target · Light Monitoring")
         case .lowLatency: AppLanguage.text("低延迟 · 仅监测帧时间", "Low Latency · Frame Timing Only")
         case .monitoring: AppLanguage.text("仅监测帧时间", "Frame Timing Only")
         }
@@ -400,12 +419,14 @@ private struct EngineSettingsView: View {
 
                     VStack(alignment: .leading, spacing: 12) {
                         Label(AppLanguage.text("Apple 芯片图形方案", "Apple Silicon Graphics"), systemImage: "cpu").font(.headline)
-                        Picker(AppLanguage.text("目标程序", "Target App"), selection: $model.graphicsTarget) {
-                            ForEach(GraphicsTarget.allCases) { Text($0.title).tag($0) }
-                        }.pickerStyle(.segmented)
-                        Text(model.graphicsTarget.recommendation).font(.system(size: 12)).lineSpacing(5)
-                        Text(AppLanguage.text("此选项只显示配置建议，不会修改瓶的后端。功能随引擎版本变化，请在引擎中确认可用选项。", "Check the available graphics options in your engine. The selection here shows guidance for each app type."))
-                            .font(.system(size: 10)).foregroundStyle(Theme.muted).lineSpacing(4)
+                        Toggle(AppLanguage.text("按游戏自动选择图形后端", "Automatically Choose the Graphics Backend"), isOn: $model.automaticGraphics)
+                            .disabled(!model.lowLatencyAvailable)
+                        Text(model.lowLatencyAvailable
+                             ? AppLanguage.text("内置 Mach9 会按启动参数或图形依赖选择 DX9、DX11、DX12 或 Vulkan。无法确定时沿用引擎默认。下次从 WinLift 启动时生效，游戏卡片里的手动设置优先。",
+                                                "Bundled Mach9 uses launch arguments or graphics imports to choose DX9, DX11, DX12, or Vulkan. If the API is unclear, it uses the engine defaults. Applies on the next launch from WinLift. Per-game manual settings take priority.")
+                             : AppLanguage.text("切换到内置 Mach9 后可以启用自动选择。外部引擎使用自己的图形设置。",
+                                                "Select bundled Mach9 to use auto-selection. External engines use their own graphics settings."))
+                            .font(.system(size: 11)).foregroundStyle(Theme.muted).lineSpacing(4)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -420,7 +441,7 @@ private struct EngineSettingsView: View {
                             Button(AppLanguage.text("可清理缓存", "Cache Folder")) { model.openFolder(model.store.cacheDirectory) }
                             Button(AppLanguage.text("日志", "Logs")) { model.openFolder(model.store.logsDirectory) }
                         }.controlSize(.small)
-                        Text(AppLanguage.text("游戏进度和已安装的文件在「游戏数据」里。退出游戏后，可按游戏名清理「缓存」中的渲染缓存和临时文件。",
+                        Text(AppLanguage.text("游戏进度和已安装的文件在 GameData 里。退出游戏后，可按游戏名清理 Cache 中的渲染缓存和临时文件。",
                                               "Saves and installed files are in Game Data. Close the game before clearing its rendering cache or temporary files."))
                             .font(.system(size: 11)).foregroundStyle(Theme.muted)
                     }
