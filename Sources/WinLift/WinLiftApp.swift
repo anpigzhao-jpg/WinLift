@@ -14,6 +14,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshVisibleLibrary() }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.requestTermination() == false ? .terminateCancel : .terminateNow
     }
@@ -58,6 +60,7 @@ struct WinLiftApp: App {
             CommandGroup(replacing: .newItem) {
                 Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
                 Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
+                Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
             }
             CommandGroup(replacing: .appSettings) {
                 Button(AppLanguage.text("运行设置…", "Run Settings…")) {

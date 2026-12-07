@@ -105,6 +105,97 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertNil(installed.preparation)
     }
 
+    func testDiscoveryFindsSteamClientAndInstalledGameInSetupBottle() throws {
+        let files = FileManager.default
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        try files.createDirectory(at: store.downloadsDirectory, withIntermediateDirectories: true)
+        let setup = store.downloadsDirectory.appendingPathComponent("SteamSetup (2).exe")
+        try files.copyItem(at: fixture(architecture: .x86), to: setup)
+        let installer = try store.makeEntry(for: setup)
+        XCTAssertTrue(installer.isSteamInstaller)
+        XCTAssertEqual(LibraryDiscovery.scanWorkspace(store: store).map(\.name), [installer.name])
+
+        let prefix = store.bottleURL(for: installer.id, name: installer.name)
+        let steam = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam")
+        let game = steam.appendingPathComponent("steamapps/common/DDDA")
+        try files.createDirectory(at: game, withIntermediateDirectories: true)
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        try files.copyItem(at: setup, to: steam.appendingPathComponent("steam.exe"))
+        try files.copyItem(at: setup, to: game.appendingPathComponent("DDDA.exe"))
+        let manifest = #""AppState" { "appid" "367500" "name" "Dragon's Dogma" "installdir" "DDDA" "StateFlags" "4" }"#
+        try Data(manifest.utf8).write(to: steam.appendingPathComponent("steamapps/appmanifest_367500.acf"))
+
+        let discovered = LibraryDiscovery.scanWorkspace(store: store, known: [installer])
+        XCTAssertEqual(discovered.map(\.name), ["Steam", "Dragon's Dogma"])
+        let client = try XCTUnwrap(discovered.first(where: \.isSteamClient))
+        let play = try XCTUnwrap(discovered.first(where: { $0.steamGame != nil }))
+        XCTAssertEqual(client.architecture, .x86)
+        XCTAssertEqual(play.librarySource, .steam)
+        XCTAssertEqual(play.libraryPath, game.appendingPathComponent("DDDA.exe").resolvingSymlinksInPath().path)
+        let plan = try LaunchPlan.make(entry: play, runtime: fakeRuntime(), bottle: nil, store: store)
+        XCTAssertEqual(plan.prefix?.path, prefix.resolvingSymlinksInPath().path)
+        XCTAssertEqual(plan.arguments, [client.executablePath, "-applaunch", "367500"])
+        XCTAssertNil(plan.preparation)
+    }
+
+    func testCustomSteamLocationAndEpicManifestUseOriginalBottle() throws {
+        let files = FileManager.default
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        let prefix = store.bottleURL(for: UUID())
+        let client = prefix.appendingPathComponent("drive_c/Apps/Steam/steam.exe")
+        let manifests = prefix.appendingPathComponent("drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests")
+        let drives = prefix.appendingPathComponent("dosdevices")
+        let epic = temporary.appendingPathComponent("Library/Game/Binaries/Launch.exe")
+        for folder in [client.deletingLastPathComponent(), manifests, drives, epic.deletingLastPathComponent()] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let exe = try fixture()
+        try files.copyItem(at: exe, to: client)
+        try files.copyItem(at: exe, to: epic)
+        try files.createSymbolicLink(atPath: drives.appendingPathComponent("c:").path, withDestinationPath: "../drive_c")
+        try files.createSymbolicLink(at: drives.appendingPathComponent("d:"), withDestinationURL: temporary.appendingPathComponent("Library"))
+        let registry = #"""
+        [Software\\Valve\\Steam] 1700000000
+        "InstallPath"="C:\\Apps\\Steam"
+        """#
+        try Data(registry.utf8).write(to: prefix.appendingPathComponent("system.reg"))
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+        let manifest = #"{"DisplayName":"Epic Game","InstallLocation":"D:\\Game","LaunchExecutable":"Binaries\\Launch.exe","bIsIncompleteInstall":false}"#
+        try Data(manifest.utf8).write(to: manifests.appendingPathComponent("game.item"))
+        let incomplete = manifest.replacingOccurrences(of: "false", with: "true")
+        try Data(incomplete.utf8).write(to: manifests.appendingPathComponent("incomplete.item"))
+
+        let found = LibraryDiscovery.scanWorkspace(store: store)
+        XCTAssertEqual(found.count, 2)
+        XCTAssertEqual(found.first(where: \.isSteamClient)?.executablePath, client.resolvingSymlinksInPath().path)
+        let entry = try XCTUnwrap(found.first(where: { $0.librarySource == .epic }))
+        XCTAssertEqual(entry.name, "Epic Game")
+        XCTAssertEqual(entry.libraryPath, epic.resolvingSymlinksInPath().path)
+        let plan = try LaunchPlan.make(entry: entry, runtime: fakeRuntime(), bottle: nil, store: store)
+        XCTAssertEqual(plan.prefix?.path, prefix.resolvingSymlinksInPath().path)
+        XCTAssertNil(plan.preparation)
+    }
+
+    func testDiskDiscoveryKeepsHiddenEntriesAndIgnoresInvalidExecutables() throws {
+        let files = FileManager.default
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        let root = temporary.appendingPathComponent("Games")
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let exe = root.appendingPathComponent("Game.EXE")
+        try files.copyItem(at: fixture(), to: exe)
+        try files.copyItem(at: fixture(name: "helper.dll", dll: true), to: root.appendingPathComponent("NotApp.exe"))
+        try Data("plain text".utf8).write(to: root.appendingPathComponent("Fake.exe"))
+
+        let found = LibraryDiscovery.scanDisk([root, root], store: store, known: [])
+        XCTAssertEqual(found.map(\.executablePath), [exe.resolvingSymlinksInPath().path])
+        var entry = try XCTUnwrap(found.first)
+        entry.isHidden = true
+        try store.save([entry])
+        XCTAssertEqual(try store.load(), [entry])
+        XCTAssertTrue(LibraryDiscovery.scanDisk([root], store: store, known: try store.load()).isEmpty)
+    }
+
     func testWorkspaceMigrationPreservesSteamDataAfterMovingMainFolder() throws {
         let legacy = temporary.appendingPathComponent("Legacy")
         let id = UUID()

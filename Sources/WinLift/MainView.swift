@@ -117,9 +117,16 @@ struct MainView: View {
             }
             Spacer()
             if model.section != .diagnostics {
-                if model.hasSteamClient {
-                    Button(AppLanguage.text("导入 Steam 游戏", "Import Steam Games"), action: model.importSteamGames).disabled(model.importing)
+                Button(AppLanguage.text("导入 Steam 游戏", "Import Steam Games"), action: model.importSteamGames).disabled(model.importing)
+                Menu {
+                    Button(AppLanguage.text("立即扫描磁盘", "Scan Disk Now"), action: model.rescanLibrary)
+                    Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
+                } label: {
+                    Image(systemName: "arrow.trianglehead.clockwise")
+                        .accessibilityLabel(AppLanguage.text("扫描应用", "Scan Apps"))
                 }
+                .menuStyle(.borderedButton)
+                .help(AppLanguage.text("扫描应用", "Scan Apps"))
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
                     TextField(AppLanguage.text("搜索应用", "Search apps"), text: $model.search).textFieldStyle(.plain)
@@ -137,20 +144,20 @@ struct MainView: View {
 
     private var library: some View {
         VStack(spacing: 0) {
-            if !model.entries.isEmpty {
+            if model.section == .all {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkle").foregroundStyle(Theme.accent)
-                    Text(AppLanguage.text("游戏性能", "Game Performance")).fontWeight(.medium)
-                    Text(AppLanguage.text("在游戏卡片设置后端、低延迟与基准", "Set the backend, latency and benchmarks on the game card")).foregroundStyle(Theme.muted)
+                    Picker(AppLanguage.text("应用分类", "App Category"), selection: $model.libraryFilter) {
+                        ForEach(LibraryFilter.allCases) { filter in Text(filter.title).tag(filter) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                     Spacer()
-                    Button { model.showSettings = true } label: {
-                        Text(AppLanguage.text("配置", "Settings"))
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 28)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(Theme.accent)
-                }.font(.system(size: 11)).padding(13).background(Theme.panel)
-                    .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 30)
+                    if model.scanningLibrary {
+                        ProgressView().controlSize(.mini)
+                        Text(AppLanguage.text("正在扫描应用", "Scanning for apps")).foregroundStyle(Theme.muted)
+                    }
+                }.font(.system(size: 11)).padding(.horizontal, 30)
             }
 
             if model.filteredEntries.isEmpty {
@@ -189,6 +196,10 @@ struct MainView: View {
     private var emptyDetail: String {
         if !model.search.isEmpty { return AppLanguage.text("换个关键词试试。", "Try a different search.") }
         if model.section == .running { return AppLanguage.text("启动的应用会显示在这里。", "Running apps appear here.") }
+        if model.libraryFilter == .hidden { return AppLanguage.text("右键点击卡片可隐藏应用。", "Right-click a card to hide an app.") }
+        if model.libraryFilter == .steam { return AppLanguage.text("完成 SteamSetup 安装后，客户端和已安装的游戏会自动出现。",
+                                                                    "Steam and its installed games appear after SteamSetup finishes.") }
+        if model.libraryFilter != .all { return AppLanguage.text("此分类暂无应用。", "No apps in this category yet.") }
         if model.configurationReady && model.runtime?.kind == .wine && model.autoLaunch {
             return AppLanguage.text("WinLift 会在首次运行这个程序时自动准备 Windows 环境。", "WinLift prepares a Windows environment the first time you run this app.")
         }
@@ -260,7 +271,8 @@ private struct ApplicationCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
             HStack {
-                Image(systemName: "app.fill").font(.system(size: 29, weight: .light)).foregroundStyle(Theme.muted)
+                Image(systemName: entry.isSteamClient ? "gamecontroller.fill" : "app.fill")
+                    .font(.system(size: 29, weight: .light)).foregroundStyle(Theme.muted)
                 Spacer()
                 Text(entry.steamGame.map { "Steam · \($0.appID)" } ?? entry.architecture.displayName)
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -268,9 +280,9 @@ private struct ApplicationCard: View {
                     .background(Color.white.opacity(0.04)).clipShape(Capsule())
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text(entry.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                Text(entry.gameSettings?.backend.title ?? URL(fileURLWithPath: entry.executablePath).lastPathComponent)
-                    .font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(1)
+                Text(entry.isSteamClient ? "Steam" : entry.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                Text(entry.libraryPath).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
+                    .lineLimit(1).truncationMode(.middle).help(entry.libraryPath)
             }
             if model.lowLatencyAvailable || entry.lowInputLatency == true {
                 Toggle(AppLanguage.text("低输入延迟", "Low Input Latency"), isOn: Binding(
@@ -331,9 +343,16 @@ private struct ApplicationCard: View {
         }.padding(18).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line))
             .contextMenu {
+                Button(entry.isHidden == true ? AppLanguage.text("取消隐藏", "Unhide") : AppLanguage.text("隐藏", "Hide")) {
+                    model.setHidden(entry.isHidden != true, for: entry)
+                }
+                Button(AppLanguage.text("复制路径", "Copy Path")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(entry.libraryPath, forType: .string)
+                }
                 Button(AppLanguage.text("打开游戏数据", "Open Game Data")) { model.openGameData(entry) }
                 Button(AppLanguage.text("在 Finder 中显示", "Show in Finder")) {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.steamGame?.installationPath ?? entry.executablePath)])
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.libraryPath)])
                 }
                 Button(AppLanguage.text("从启动栏移除", "Remove from App Library"), role: .destructive) { model.remove(entry) }.disabled(state?.active == true)
             }
@@ -423,7 +442,7 @@ private struct EngineSettingsView: View {
                             .disabled(!model.lowLatencyAvailable)
                         Text(model.lowLatencyAvailable
                              ? AppLanguage.text("内置 Mach9 会按启动参数或图形依赖选择 DX9、DX11、DX12 或 Vulkan。无法确定时沿用引擎默认。下次从 WinLift 启动时生效，游戏卡片里的手动设置优先。",
-                                                "Bundled Mach9 uses launch arguments or graphics imports to choose DX9, DX11, DX12, or Vulkan. If the API is unclear, it uses the engine defaults. Applies on the next launch from WinLift. Per-game manual settings take priority.")
+                                                "Bundled Mach9 picks DX9, DX10, DX11, DX12, or Vulkan from the game profile, launch arguments or graphics imports. Changes apply on the next launch. Per-game manual settings take priority.")
                              : AppLanguage.text("切换到内置 Mach9 后可以启用自动选择。外部引擎使用自己的图形设置。",
                                                 "Select bundled Mach9 to use auto-selection. External engines use their own graphics settings."))
                             .font(.system(size: 11)).foregroundStyle(Theme.muted).lineSpacing(4)

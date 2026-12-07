@@ -44,6 +44,41 @@ final class GraphicsPlanTests: XCTestCase {
         XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .engineDefault)
     }
 
+    func testDX10UsesDXMTAndDragonsDogmaUsesDX9WithoutVulkanPacing() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let exe = directory.appendingPathComponent("DX10.exe")
+        try writePE(["d3d10core.dll"], to: exe)
+        var entry = AppEntry(name: "Game", executablePath: exe.path, architecture: .x64)
+        let dx10 = GraphicsPlan.resolve(entry, enabled: true)
+        XCTAssertEqual(dx10.backend, .direct3D10)
+        XCTAssertEqual(dx10.switches, ["dxgi=dxmt"])
+        XCTAssertFalse(dx10.mayPresentWithVulkan)
+
+        entry.steamGame = SteamGame(appID: 367500, installationPath: directory.path)
+        let dx9 = GraphicsPlan.resolve(entry, enabled: true)
+        XCTAssertEqual(dx9, GraphicsPlan(backend: .direct3D9, source: .steamProfile))
+        XCTAssertEqual(dx9.switches, ["d3d9=mtld3d"])
+        XCTAssertFalse(dx9.mayPresentWithVulkan)
+        var settings = GameSettings()
+        settings.backend = .wineD3D
+        entry.gameSettings = settings
+        XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .wineD3D)
+    }
+
+    func testDiscoveryEnablesVulkanPacingOnlyForNewSupportedGames() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let exe = directory.appendingPathComponent("Game.exe")
+        try writePE(["vulkan-1.dll"], to: exe)
+        let entry = AppEntry(name: "Game", executablePath: exe.path, architecture: .x64)
+        let store = LibraryStore(root: directory)
+        let automatic = LibraryDiscovery.preparedEntries([entry], existing: [], automaticGraphics: true, store: store)
+        XCTAssertEqual(automatic.first?.adaptivePerformance, true)
+        XCTAssertEqual(LibraryDiscovery.preparedEntries([entry], existing: [entry], automaticGraphics: true, store: store), [entry])
+        XCTAssertEqual(LibraryDiscovery.preparedEntries([entry], existing: [], automaticGraphics: false, store: store), [entry])
+    }
+
     private func makeDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

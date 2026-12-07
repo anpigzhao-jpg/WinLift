@@ -1,13 +1,14 @@
 import Foundation
 
 public enum GraphicsBackend: String, Codable, CaseIterable, Sendable {
-    case automatic, engineDefault, direct3D9, direct3D11, direct3D12, vulkan, wineD3D
+    case automatic, engineDefault, direct3D9, direct3D10, direct3D11, direct3D12, vulkan, wineD3D
 
     public var title: String {
         switch self {
         case .automatic: AppLanguage.text("按游戏自动选择", "Auto-select for Each Game")
         case .engineDefault: AppLanguage.text("引擎默认", "Engine Default")
         case .direct3D9: "DX9 / mtld3d"
+        case .direct3D10: "DX10 / DXMT"
         case .direct3D11: "DX11 / DXMT"
         case .direct3D12: "DX12 / vkd3d-proton"
         case .vulkan: "Vulkan / KosmicKrisp"
@@ -151,7 +152,7 @@ enum GameRules {
         if settings.metalHUD { switches.append("metal_hud=true") }
 
         var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
-        if (name.lowercased() != "steam.exe" || entry.steamGame != nil),
+        if graphics.mayPresentWithVulkan, (name.lowercased() != "steam.exe" || entry.steamGame != nil),
            (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
             options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
                 ?? store.frameCaptureURL(for: entry.id)).path

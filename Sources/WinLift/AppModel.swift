@@ -22,6 +22,26 @@ enum LibrarySection: String, CaseIterable, Identifiable {
     }
 }
 
+enum LibraryFilter: String, CaseIterable, Identifiable {
+    case all, steam, epic, standalone, hidden
+
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .all: AppLanguage.text("全部", "All Apps")
+        case .steam: "Steam"
+        case .epic: "Epic"
+        case .standalone: AppLanguage.text("单机 / 其他", "Standalone")
+        case .hidden: AppLanguage.text("已隐藏", "Hidden")
+        }
+    }
+
+    func includes(_ entry: AppEntry) -> Bool {
+        if entry.isHidden == true { return self == .hidden }
+        return self == .all || rawValue == entry.librarySource.rawValue
+    }
+}
+
 enum AppRunState {
     case preparing, initializing, running, handedToSteam, finished, stopping, stopped, launchFailed
     case exited(Int32)
@@ -123,6 +143,15 @@ final class AppModel: ObservableObject {
     private var applicationDiagnostics: DiagnosticRun?
     private var diagnosticMaintenance: DispatchSourceTimer?
     private var runFolders: [UUID: URL] = [:]
+    @Published var scanningLibrary = false
+    @Published var libraryFilter: LibraryFilter = .all
+    private var scanFolders: [String] = []
+    private var removedDiscoveries: Set<String> = []
+    private var libraryMaintenance: AnyCancellable?
+    private var lastDiskScan = Date.distantPast
+    private var pendingDiskScan = false
+    private var diskScanTask: Task<[AppEntry], Never>?
+    private var steamInstallWatchers: [UUID: Task<Void, Never>] = [:]
     private var workspaceReady = false
     private var outputBuffer: OutputBuffer!
     private var processIDs: [UUID: Int32] = [:]
@@ -157,6 +186,8 @@ final class AppModel: ObservableObject {
         bottle = settings.bottle
         autoLaunch = settings.autoLaunch
         automaticGraphics = settings.automaticGraphics ?? true
+        scanFolders = settings.scanFolders ?? []
+        removedDiscoveries = settings.removedDiscoveries ?? []
         entries = savedEntries
         workspaceReady = workspaceError == nil
         if let workspaceError {
@@ -174,6 +205,10 @@ final class AppModel: ObservableObject {
             timer.resume()
         }
         outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output, archive: false) }
+        refreshLibrary(disk: true)
+        libraryMaintenance = Timer.publish(every: 20, on: .main, in: .default).autoconnect().sink { [weak self] _ in
+            self?.refreshVisibleLibrary()
+        }
     }
 
     var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
@@ -183,11 +218,10 @@ final class AppModel: ObservableObject {
     var adaptiveAvailable: Bool { runtime.flatMap { RuntimeDiscovery.adaptiveLayer(for: $0) } != nil }
     var lowLatencyAvailable: Bool { runtime.map(RuntimeDiscovery.isBundledWine) == true }
     var activeEngineKey: String? { runtime.map(WorkspacePaths.engineKey) }
-    var hasSteamClient: Bool { entries.contains { $0.steamGame == nil && $0.executablePath.lowercased().hasSuffix("/steam.exe") } }
     var filteredEntries: [AppEntry] {
         entries.filter { entry in
-            (section != .running || states[entry.id]?.active == true) &&
-            (search.isEmpty || entry.name.localizedCaseInsensitiveContains(search))
+            (section == .running ? states[entry.id]?.active == true : libraryFilter.includes(entry)) &&
+            (search.isEmpty || entry.name.localizedCaseInsensitiveContains(search) || entry.libraryPath.localizedCaseInsensitiveContains(search))
         }
     }
 
@@ -244,10 +278,25 @@ final class AppModel: ObservableObject {
                     Result { try library.importExecutable(url, includingFolder: includingFolder) }
                 }.value
                 switch result {
-                case .success(let entry):
-                    let existing = entries.first { $0.steamGame == nil && $0.executablePath == entry.executablePath }
-                    if existing == nil { entries.append(entry); save() }
-                    if autoLaunch { launch(existing ?? entry) }
+                case .success(var entry):
+                    let key = library.discoveryKey(for: entry)
+                    if removedDiscoveries.remove(key) != nil { persistSettings() }
+                    if let index = entries.firstIndex(where: { $0.steamGame == nil && $0.executablePath == entry.executablePath }) {
+                        entries[index].isHidden = nil
+                        entry = entries[index]
+                    } else if let source = entry.importedFrom,
+                              let index = entries.firstIndex(where: {
+                                  $0.steamGame == nil && $0.executablePath == source && states[$0.id]?.active != true
+                              }) {
+                        entries[index].executablePath = entry.executablePath
+                        entries[index].importedFrom = source
+                        entries[index].isHidden = nil
+                        entry = entries[index]
+                    } else {
+                        entries.append(entry)
+                    }
+                    save()
+                    if autoLaunch { launch(entry) }
                 case .failure(let error):
                     failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
@@ -258,25 +307,151 @@ final class AppModel: ObservableObject {
     }
 
     func importSteamGames() {
-        guard !importing else { return }
-        let clients = entries.filter { $0.steamGame == nil && $0.executablePath.lowercased().hasSuffix("/steam.exe") }
+        guard workspaceReady, !importing else { return }
+        let known = entries.filter(\.isSteamClient)
+        let existing = entries
+        let automatic = automaticGraphics
         importing = true
         Task {
             let store = self.store
-            let discovered = await Task.detached(priority: .utility) {
-                clients.flatMap { SteamLibrary.installedGames(client: $0, store: store) }
+            let found = await Task.detached(priority: .utility) {
+                let steam = LibraryDiscovery.installed(in: store, clients: known).filter { $0.librarySource == .steam }
+                return LibraryDiscovery.preparedEntries(steam, existing: existing, automaticGraphics: automatic, store: store)
             }.value
             importing = false
-            var added = 0
-            for game in discovered where !entries.contains(where: {
-                $0.steamGame?.appID == game.steamGame?.appID && $0.executablePath == game.executablePath
-            }) {
-                entries.append(game)
-                added += 1
+            let added = mergeDiscoveries(found)
+            if found.isEmpty {
+                errorMessage = entries.contains(where: \.isSteamInstaller)
+                    ? AppLanguage.text("请启动库中的 SteamSetup 并完成安装。WinLift 找到 Steam 后会自动添加卡片。",
+                                       "Launch SteamSetup from the library and finish installing. WinLift adds the Steam card when it finds the client.")
+                    : AppLanguage.text("请先将 Windows 版 SteamSetup.exe 添加到 WinLift 并完成安装。",
+                                       "Add the Windows SteamSetup.exe to WinLift and finish installing it first.")
+                return
             }
-            if added > 0 { save() }
-            appendLog(AppLanguage.text("Steam · 找到 \(discovered.count) 款已安装游戏，新增 \(added) 款", "Steam · Installed games found \(discovered.count) · Added \(added)"))
-            if discovered.isEmpty { errorMessage = AppLanguage.text("未找到 WinLift 的 Steam 容器中已安装的游戏。请先在 Steam 中完成安装。", "Install a game in WinLift's Steam bottle before importing it.") }
+            let games = found.filter { $0.steamGame != nil }
+            appendLog(AppLanguage.text("Steam · 找到 \(games.count) 款已安装游戏，新增 \(added) 款", "Steam · Installed games found \(games.count) · Added \(added)"))
+            if games.isEmpty {
+                errorMessage = AppLanguage.text("已经找到 Steam。请在 Steam 中安装一款游戏，再点「导入 Steam 游戏」。",
+                                               "Steam was found. Install a game in Steam, then choose Import Steam Games.")
+            }
+        }
+    }
+
+    func refreshVisibleLibrary() {
+        let foreground = NSApp.isActive
+        let disk = foreground && Date().timeIntervalSince(lastDiskScan) > 180 && runningCount == 0
+        refreshLibrary(disk: disk, bottles: foreground && runningCount == 0)
+    }
+
+    func chooseScanFolder() {
+        let panel = NSOpenPanel()
+        panel.title = AppLanguage.text("选择要自动扫描的文件夹", "Choose a Folder to Scan")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        scanFolders = Array(Set(scanFolders + panel.urls.map(\.path))).sorted()
+        persistSettings()
+        refreshLibrary(disk: true)
+    }
+
+    func rescanLibrary() { refreshLibrary(disk: true) }
+
+    private func refreshLibrary(disk: Bool = false, bottles: Bool = true) {
+        guard workspaceReady else { return }
+        if scanningLibrary {
+            pendingDiskScan = pendingDiskScan || disk
+            return
+        }
+        if disk { lastDiskScan = Date() }
+        scanningLibrary = true
+        let known = entries
+        let extra = scanFolders
+        let automatic = automaticGraphics
+        Task { [weak self, store] in
+            let matches = await Task.detached(priority: .background) {
+                let found = LibraryDiscovery.scanWorkspace(store: store, includingFiles: bottles || disk, known: known)
+                return LibraryDiscovery.preparedEntries(found, existing: known, automaticGraphics: automatic, store: store)
+            }.value
+            self?.mergeDiscoveries(matches)
+            if disk, let existing = self?.entries {
+                let scan = Task.detached(priority: .background) {
+                    let roots = extra.map { URL(fileURLWithPath: $0, isDirectory: true) } + LibraryDiscovery.diskFolders()
+                    let found = LibraryDiscovery.scanDisk(roots, store: store, known: existing)
+                    if Task.isCancelled { return [] as [AppEntry] }
+                    return LibraryDiscovery.preparedEntries(found, existing: existing, automaticGraphics: automatic, store: store)
+                }
+                self?.diskScanTask = scan
+                let external = await scan.value
+                self?.diskScanTask = nil
+                if !scan.isCancelled { self?.mergeDiscoveries(external) }
+            }
+            self?.scanningLibrary = false
+            if self?.pendingDiskScan == true {
+                self?.pendingDiskScan = false
+                self?.refreshLibrary(disk: true)
+            }
+        }
+    }
+
+    @discardableResult
+    private func mergeDiscoveries(_ found: [AppEntry]) -> Int {
+        guard !found.isEmpty else { return 0 }
+        var result = entries
+        var indices: [String: Int] = [:]
+        for (index, entry) in result.enumerated() {
+            indices[store.discoveryKey(for: entry)] = index
+            if let source = entry.importedFrom { indices[source] = index }
+        }
+        var added = 0
+        var newSteamGames: [String: AppEntry] = [:]
+        for entry in found {
+            let key = store.discoveryKey(for: entry)
+            guard !removedDiscoveries.contains(key) else { continue }
+            let index = indices[key] ?? (entry.steamGame == nil ? indices[entry.executablePath] : nil)
+            if let index {
+                if let game = entry.steamGame { result[index].steamGame = game }
+                if entry.steamGame != nil || entry.isSteamClient { result[index].architecture = entry.architecture }
+                if let source = entry.source { result[index].source = source }
+                if let bottleID = entry.wineBottleID { result[index].wineBottleID = bottleID }
+            } else {
+                indices[key] = result.count
+                result.append(entry)
+                added += 1
+                if entry.steamGame != nil { newSteamGames[entry.executablePath] = entry }
+            }
+        }
+        if result != entries {
+            entries = result
+            save()
+        }
+        if let runtime, !newSteamGames.isEmpty {
+            Task {
+                for game in newSteamGames.values {
+                    do { try await launcher.refreshSteamRules(for: game, runtime: runtime) }
+                    catch { appendLog(error.localizedDescription) }
+                }
+            }
+        }
+        return added
+    }
+
+    private func watchSteamInstallation(_ entry: AppEntry) {
+        guard entry.isSteamInstaller, steamInstallWatchers[entry.id] == nil else { return }
+        steamInstallWatchers[entry.id] = Task { [weak self, store] in
+            defer { self?.steamInstallWatchers[entry.id] = nil }
+            for _ in 0..<90 {
+                if Task.isCancelled { return }
+                let client = await Task.detached(priority: .utility) {
+                    let executable = URL(fileURLWithPath: entry.executablePath)
+                    let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
+                    return SteamLibrary.installedClient(in: prefix, store: store)
+                }.value
+                if Task.isCancelled { return }
+                if let client { self?.mergeDiscoveries([client]); return }
+                guard self != nil else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
         }
     }
 
@@ -286,6 +461,10 @@ final class AppModel: ObservableObject {
             pendingLaunchIDs.insert(entry.id)
             showSettings = true
             return
+        }
+        if !entry.isSteamInstaller {
+            diskScanTask?.cancel()
+            pendingDiskScan = false
         }
         if entry.steamGame != nil && !RuntimeDiscovery.isBundledWine(runtime) {
             errorMessage = AppLanguage.text("请在运行设置选择内置 Wine，然后启动 Steam 游戏。", "Select bundled Wine in Run Settings to launch Steam games.")
@@ -356,12 +535,15 @@ final class AppModel: ObservableObject {
                 save()
             }
             appendLog(AppLanguage.text("\(entry.name) · 已启动进程", "\(entry.name) · Process started"))
+            watchSteamInstallation(entry)
         case .output(let output): appendLog("\(entry.name) · \(output)")
         case .finished(let code):
             runningSteamRuntime.removeValue(forKey: entry.id)
             let success: AppRunState = entry.steamGame == nil ? .finished : .handedToSteam
             states[entry.id] = code == 0 ? success : .exited(code)
             if code != 0 { steamMonitors[entry.id]?.stop() }
+            if entry.steamGame == nil { refreshLibrary() }
+            if entry.isSteamInstaller && code == 0 { watchSteamInstallation(entry) }
             appendLog(AppLanguage.text("\(entry.name) · 进程结束（\(code)）", "\(entry.name) · Process exited (\(code))"))
         case .stopped:
             runningSteamRuntime.removeValue(forKey: entry.id)
@@ -486,8 +668,17 @@ final class AppModel: ObservableObject {
 
     func stopBenchmark() { benchmarkTask?.cancel() }
 
+    func setHidden(_ hidden: Bool, for entry: AppEntry) {
+        guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        entries[index].isHidden = hidden ? true : nil
+        save()
+    }
+
     func remove(_ entry: AppEntry) {
         guard states[entry.id]?.active != true else { return }
+        removedDiscoveries.insert(store.discoveryKey(for: entry))
+        if let source = entry.importedFrom { removedDiscoveries.insert(source) }
+        persistSettings()
         entries.removeAll { $0.id == entry.id }
         pendingLaunchIDs.remove(entry.id)
         states.removeValue(forKey: entry.id)
@@ -496,6 +687,7 @@ final class AppModel: ObservableObject {
         processIDs.removeValue(forKey: entry.id)
         launchProfiles.removeValue(forKey: entry.id)
         runFolders.removeValue(forKey: entry.id)
+        steamInstallWatchers[entry.id]?.cancel()
         saveSettings(for: entry)
     }
 
@@ -538,8 +730,7 @@ final class AppModel: ObservableObject {
     }
 
     func openGameData(_ entry: AppEntry) {
-        let executable = URL(fileURLWithPath: entry.executablePath)
-        let bottle = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
+        let bottle = store.initializedBottle(for: entry) ?? store.bottleURL(for: entry.id, name: entry.name)
         openFolder(bottle)
     }
 
@@ -572,6 +763,8 @@ final class AppModel: ObservableObject {
         settings.bottle = bottle
         settings.autoLaunch = autoLaunch
         settings.automaticGraphics = automaticGraphics
+        settings.scanFolders = scanFolders.isEmpty ? nil : scanFolders
+        settings.removedDiscoveries = removedDiscoveries.isEmpty ? nil : removedDiscoveries
         do { try store.saveSettings(settings) }
         catch { errorMessage = error.localizedDescription }
     }

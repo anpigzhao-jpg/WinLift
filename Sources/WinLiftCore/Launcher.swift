@@ -65,12 +65,15 @@ public final class WineLauncher: @unchecked Sendable {
                 try job.checkCancellation()
                 let plan = try LaunchPlan.make(entry: entry, runtime: runtime,
                                                bottle: crossOverBottle, store: store)
+                let bundled = RuntimeDiscovery.isBundledWine(runtime)
+                let automatic = bundled && ((try? store.loadSettings().automaticGraphics) ?? true)
+                let graphics = GraphicsPlan.resolve(entry, enabled: automatic)
                 if entry.steamGame != nil,
                    (try? MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: nil)) != nil {
                     throw WinLiftError.alreadyRunning
                 }
                 let raw = archive?.directory.appendingPathComponent("frames.log") ?? store.frameCaptureURL(for: entry.id)
-                if entry.gameSettings?.vulkanTiming == true, RuntimeDiscovery.adaptiveLayer(for: runtime) != nil {
+                if graphics.mayPresentWithVulkan, entry.gameSettings?.vulkanTiming == true, RuntimeDiscovery.adaptiveLayer(for: runtime) != nil {
                     try? VulkanFrameCapture.start(at: raw)
                 }
                 if let preparation = plan.preparation {
@@ -101,7 +104,7 @@ public final class WineLauncher: @unchecked Sendable {
                 }
                 var adaptive: AdaptiveSession?
                 let isSteam = URL(fileURLWithPath: entry.executablePath).lastPathComponent.lowercased() == "steam.exe"
-                if !isSteam, entry.steamGame == nil,
+                if graphics.mayPresentWithVulkan, !isSteam, entry.steamGame == nil,
                    (entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true), let onPerformance,
                    let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
                     do {
@@ -118,9 +121,7 @@ public final class WineLauncher: @unchecked Sendable {
                 let session = adaptive
                 defer { session?.finish() }
                 var environment = plan.environment
-                if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
-                    let automatic = (try? store.loadSettings().automaticGraphics) ?? true
-                    let graphics = GraphicsPlan.resolve(entry, enabled: automatic)
+                if bundled, let prefix = plan.prefix {
                     environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix,
                                                        graphics: graphics, runFolder: archive?.directory)
                     emit(AppLanguage.text("图形方案 · \(graphics.summary)\n", "Graphics profile · \(graphics.summary)\n"))
@@ -187,7 +188,7 @@ public final class WineLauncher: @unchecked Sendable {
         var environment = original
         let executable = URL(fileURLWithPath: entry.executablePath)
         var rules: [String] = []
-        if executable.lastPathComponent.lowercased() == "steam.exe" {
+        if entry.isSteamClient || entry.steamGame != nil || entry.isSteamInstaller {
             let file = try GameRules.writeSteamRules(prefix: prefix, store: store, runtime: runtime,
                                                      replacing: entry, runFolders: currentRunFolders())
             if environment["WINE_COMPATDB_FILE"] == nil {
@@ -210,7 +211,8 @@ public final class WineLauncher: @unchecked Sendable {
             if config.usesTwoFrames(with: graphics) && executable.lastPathComponent.lowercased() != "steam.exe" {
                 environment["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = "2"
             }
-            if executable.lastPathComponent.lowercased() != "steam.exe" && (config.adaptive || config.settings.vulkanTiming) {
+            if graphics.mayPresentWithVulkan, executable.lastPathComponent.lowercased() != "steam.exe",
+               config.adaptive || config.settings.vulkanTiming {
                 environment["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
                     ?? store.frameCaptureURL(for: entry.id)).path
             }
@@ -321,7 +323,7 @@ struct LaunchPlan {
         }
         environment.removeValue(forKey: "CX_BOTTLE")
         environment.removeValue(forKey: "CX_BOTTLE_PATH")
-        let installedPrefix = store.initializedBottle(containing: exe)
+        let installedPrefix = store.initializedBottle(for: entry)
         if showSteamWindow && installedPrefix == nil {
             throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到 Steam 使用的 WinLift Wine 容器。", "The WinLift Wine bottle for Steam could not be found."))
         }

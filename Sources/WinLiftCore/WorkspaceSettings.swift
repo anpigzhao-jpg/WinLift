@@ -7,6 +7,8 @@ public struct WorkspaceSettings: Codable, Sendable {
     public var bottle: String = ""
     public var autoLaunch: Bool = true
     public var automaticGraphics: Bool?
+    public var scanFolders: [String]?
+    public var removedDiscoveries: Set<String>?
 
     public init() {}
 }
@@ -18,6 +20,7 @@ extension LibraryStore {
             var settings = try JSONDecoder().decode(WorkspaceSettings.self, from: Data(contentsOf: url))
             settings.runtimeID = absolutePath(settings.runtimeID)
             settings.customPath = absolutePath(settings.customPath)
+            settings.scanFolders = settings.scanFolders?.map(absolutePath)
             return settings
         }
         let legacy = UserDefaults.standard
@@ -34,6 +37,7 @@ extension LibraryStore {
         var portable = settings
         portable.runtimeID = portablePath(settings.runtimeID)
         portable.customPath = portablePath(settings.customPath)
+        portable.scanFolders = settings.scanFolders?.map(portablePath)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try FileManager.default.createDirectory(at: configurationDirectory, withIntermediateDirectories: true)

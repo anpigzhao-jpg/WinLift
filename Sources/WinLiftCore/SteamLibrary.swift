@@ -3,14 +3,68 @@ import Foundation
 public struct SteamGame: Codable, Equatable, Sendable {
     public let appID: UInt32
     public let installationPath: String
+    public let gameExecutablePath: String?
 
-    public init(appID: UInt32, installationPath: String) {
+    public init(appID: UInt32, installationPath: String, gameExecutablePath: String? = nil) {
         self.appID = appID
         self.installationPath = installationPath
+        self.gameExecutablePath = gameExecutablePath
     }
 }
 
 public enum SteamLibrary {
+    public static func installedClients(store: LibraryStore) -> [AppEntry] {
+        let bottles = (try? FileManager.default.contentsOfDirectory(at: store.bottlesDirectory,
+                                                                      includingPropertiesForKeys: nil)) ?? []
+        return bottles.compactMap { installedClient(in: $0, store: store) }
+    }
+
+    public static func installedClient(in prefix: URL, store: LibraryStore) -> AppEntry? {
+        guard WorkspacePaths.identifier(in: prefix.lastPathComponent) != nil, store.isBottleReady(prefix) else { return nil }
+        let defaults = ["Program Files (x86)/Steam/steam.exe", "Program Files/Steam/steam.exe", "Steam/steam.exe"].map {
+            prefix.appendingPathComponent("drive_c/\($0)")
+        }
+        func client(at executable: URL) -> AppEntry? {
+            guard executable.lastPathComponent.lowercased() == "steam.exe",
+                  FileManager.default.isReadableFile(atPath: executable.path),
+                  let bottle = store.initializedBottle(containing: executable),
+                  bottle.resolvingSymlinksInPath().path == prefix.resolvingSymlinksInPath().path,
+                  let info = try? PEInspector.inspect(executable), !info.isDLL, info.architecture != .arm64 else { return nil }
+            return AppEntry(name: "Steam", executablePath: executable.resolvingSymlinksInPath().path, architecture: info.architecture)
+        }
+        return defaults.lazy.compactMap(client).first ?? registryClients(in: prefix).lazy.compactMap(client).first
+    }
+
+    private static func registryClients(in prefix: URL) -> [URL] {
+        let keys = [#"software\valve\steam"#, #"software\wow6432node\valve\steam"#]
+        var clients: [URL] = []
+        for filename in ["user.reg", "system.reg"] {
+            let file = prefix.appendingPathComponent(filename)
+            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            defer { try? handle.close() }
+            let limit = 16 * 1024 * 1024
+            guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { continue }
+            var inSteamKey = false
+            for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                if line.hasPrefix("[") {
+                    let key = line.dropFirst().prefix(while: { $0 != "]" })
+                        .replacingOccurrences(of: #"\\"#, with: "\\")
+                    inSteamKey = keys.contains(key.lowercased())
+                    continue
+                }
+                guard inSteamKey, let separator = line.firstIndex(of: "=") else { continue }
+                let name = line[..<separator].lowercased()
+                guard [#""steamexe""#, #""steampath""#, #""installpath""#].contains(name) else { continue }
+                let value = line[line.index(after: separator)...]
+                guard value.count > 2, value.first == "\"", value.last == "\"" else { continue }
+                let path = value.dropFirst().dropLast().replacingOccurrences(of: #"\\"#, with: "\\")
+                guard let url = WinePaths.hostURL(path, prefix: prefix) else { continue }
+                clients.append(name == #""steamexe""# ? url : url.appendingPathComponent("steam.exe"))
+            }
+        }
+        return clients
+    }
+
     public static func installedGames(client: AppEntry, store: LibraryStore) -> [AppEntry] {
         let executable = URL(fileURLWithPath: client.executablePath)
         guard client.steamGame == nil, executable.lastPathComponent.lowercased() == "steam.exe",
@@ -34,7 +88,7 @@ public enum SteamLibrary {
             let manifests = (try? files.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? []
             for manifest in manifests where manifest.pathExtension == "acf" && manifest.lastPathComponent.hasPrefix("appmanifest_") {
                 guard let installed = ValveKeyValues.read(manifest)?.object("AppState"),
-                      let id = installed.string("appid").flatMap(UInt32.init), id > 0,
+                      let id = installed.string("appid").flatMap(UInt32.init), id > 0, id != 228980,
                       manifest.deletingPathExtension().lastPathComponent == "appmanifest_\(id)",
                       let flags = installed.string("StateFlags").flatMap(UInt32.init), flags & 4 != 0,
                       let name = installed.string("name"), !name.isEmpty,
@@ -42,16 +96,29 @@ public enum SteamLibrary {
                       folder != ".", folder != "..", !folder.contains("/"), !folder.contains("\\"),
                       !folder.utf8.contains(0) else { continue }
                 let path = library.appendingPathComponent("common", isDirectory: true)
-                    .appendingPathComponent(folder, isDirectory: true).resolvingSymlinksInPath()
+                    .appendingPathComponent(folder, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
                 var directory: ObjCBool = false
                 guard files.fileExists(atPath: path.path, isDirectory: &directory), directory.boolValue,
                       apps.insert(id).inserted else { continue }
                 var entry = AppEntry(name: name, executablePath: client.executablePath, architecture: client.architecture)
-                entry.steamGame = SteamGame(appID: id, installationPath: path.path)
+                let executable = primaryExecutable(in: path, gameName: name, appID: id)
+                entry.steamGame = SteamGame(appID: id, installationPath: path.path,
+                                            gameExecutablePath: executable?.standardizedFileURL.resolvingSymlinksInPath().path)
                 result.append(entry)
             }
         }
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private static func primaryExecutable(in folder: URL, gameName: String, appID: UInt32) -> URL? {
+        let candidates = GraphicsPlan.gameExecutables(at: folder)
+        let names = [gameName, folder.lastPathComponent] + (appID == 367500 ? ["DDDA"] : [])
+        func normalized(_ value: String) -> String { String(value.lowercased().filter(\.isLetter)) }
+        if let match = candidates.first(where: { file in
+            let name = normalized(file.deletingPathExtension().lastPathComponent)
+            return !name.isEmpty && names.contains(where: { normalized($0) == name })
+        }) { return match }
+        return candidates.count == 1 ? candidates.first : nil
     }
 }
 

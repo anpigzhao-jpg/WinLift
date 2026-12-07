@@ -232,6 +232,7 @@ struct GamePerformanceView: View {
                 : AppLanguage.text("运行设置中的自动选择已关闭，本游戏使用引擎默认。", "Auto-selection is off in Run Settings. This game uses the engine defaults.")
         case .engineDefault: AppLanguage.text("由游戏及 Mach9 决定使用的后端。", "Let the game and Mach9 choose the backend.")
         case .direct3D9: AppLanguage.text("为使用 Direct3D 9 的游戏选用 mtld3d。", "Use mtld3d for Direct3D 9 games.")
+        case .direct3D10: AppLanguage.text("为使用 Direct3D 10 的游戏选用 DXMT。", "Use DXMT for Direct3D 10 games.")
         case .direct3D11: AppLanguage.text("使用 DXMT 并隐藏 DX12。游戏需支持 DX11。", "Use DXMT and hide DX12. The game must support DX11.")
         case .direct3D12: AppLanguage.text("开放 DX12。还需在支持的游戏中选择 DX12。", "Enable DX12 and select it in a game that supports it.")
         case .vulkan: AppLanguage.text("在支持的游戏中选择 Vulkan，或填写该游戏的 Vulkan 启动参数。", "Select Vulkan in the game or enter its Vulkan launch arguments.")

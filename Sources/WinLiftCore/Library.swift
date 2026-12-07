@@ -1,5 +1,9 @@
 import Foundation
 
+public enum AppSource: String, Codable, Sendable {
+    case steam, epic, standalone
+}
+
 public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var name: String
@@ -11,8 +15,29 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     public var lowInputLatency: Bool?
     public var gameSettings: GameSettings?
     public var steamGame: SteamGame?
+    public var source: AppSource?
+    public var isHidden: Bool?
+    public var importedFrom: String?
+    public var wineBottleID: UUID?
+    public var libraryPath: String { steamGame?.gameExecutablePath ?? steamGame?.installationPath ?? executablePath }
+    public var librarySource: AppSource {
+        if steamGame != nil || isSteamClient || isSteamInstaller { return .steam }
+        if let source { return source }
+        let parts = URL(fileURLWithPath: executablePath).pathComponents.map { $0.lowercased() }
+        if parts.contains("steamapps") { return .steam }
+        let filename = parts.last ?? ""
+        if parts.contains("epic games") || filename.hasPrefix("epicgameslauncher") || filename.hasPrefix("epicinstaller") {
+            return .epic
+        }
+        return .standalone
+    }
     public var isSteamClient: Bool {
         steamGame == nil && URL(fileURLWithPath: executablePath).lastPathComponent.lowercased() == "steam.exe"
+    }
+    public var isSteamInstaller: Bool {
+        guard steamGame == nil else { return false }
+        let file = URL(fileURLWithPath: executablePath).deletingPathExtension().lastPathComponent
+        return file.range(of: #"^steamsetup(?:[ -][0-9]+| \([0-9]+\))?$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     public init(id: UUID = UUID(), name: String, executablePath: String,
@@ -49,6 +74,11 @@ public struct LibraryStore: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(entries.map { $0.mappingPaths(portablePath) }).write(to: libraryURL, options: .atomic)
+    }
+
+    public func discoveryKey(for entry: AppEntry) -> String {
+        let path = portablePath(URL(fileURLWithPath: entry.executablePath).resolvingSymlinksInPath().path)
+        return entry.steamGame.map { "\(path)#steam:\($0.appID)" } ?? path
     }
 
     func portablePath(_ path: String) -> String {
@@ -122,6 +152,7 @@ public struct LibraryStore: Sendable {
             if !includingFolder, files.contentsEqual(atPath: source.path, andPath: destination.path) {
                 var imported = entry
                 imported.executablePath = destination.path
+                imported.importedFrom = entry.executablePath
                 return imported
             }
             destination = downloadsDirectory.appendingPathComponent("\(name) \(number)", isDirectory: includingFolder)
@@ -134,6 +165,7 @@ public struct LibraryStore: Sendable {
         try files.moveItem(at: staging, to: destination)
         var imported = entry
         imported.executablePath = (includingFolder ? destination.appendingPathComponent(executable.lastPathComponent) : destination).path
+        imported.importedFrom = entry.executablePath
         return imported
     }
 
@@ -159,6 +191,13 @@ public struct LibraryStore: Sendable {
         return isBottleReady(prefix) ? prefix : nil
     }
 
+    public func initializedBottle(for entry: AppEntry) -> URL? {
+        if let prefix = initializedBottle(containing: URL(fileURLWithPath: entry.executablePath)) { return prefix }
+        guard let id = entry.wineBottleID else { return nil }
+        let prefix = bottleURL(for: id)
+        return isBottleReady(prefix) ? prefix.resolvingSymlinksInPath() : nil
+    }
+
     func isBottleReady(_ prefix: URL) -> Bool {
         let files = FileManager.default
         return files.fileExists(atPath: prefix.appendingPathComponent(".winlift-ready").path)
@@ -174,8 +213,10 @@ extension AppEntry {
     func mappingPaths(_ transform: (String) -> String) -> Self {
         var entry = self
         entry.executablePath = transform(executablePath)
+        entry.importedFrom = importedFrom.map(transform)
         if let game = steamGame {
-            entry.steamGame = SteamGame(appID: game.appID, installationPath: transform(game.installationPath))
+            entry.steamGame = SteamGame(appID: game.appID, installationPath: transform(game.installationPath),
+                                        gameExecutablePath: game.gameExecutablePath.map(transform))
         }
         return entry
     }
