@@ -1,5 +1,9 @@
 import Foundation
 
+public enum LibraryScanMode: String, Codable, CaseIterable, Sendable {
+    case quick, full, off
+}
+
 public struct WorkspaceSettings: Codable, Sendable {
     public var language: AppLanguage?
     public var runtimeID: String = ""
@@ -7,6 +11,7 @@ public struct WorkspaceSettings: Codable, Sendable {
     public var bottle: String = ""
     public var autoLaunch: Bool = true
     public var automaticGraphics: Bool?
+    public var libraryScanMode: LibraryScanMode?
     public var scanFolders: [String]?
     public var removedDiscoveries: Set<String>?
 

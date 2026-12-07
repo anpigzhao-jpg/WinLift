@@ -3,6 +3,30 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WinLiftCore
 
+private extension LibraryScanMode {
+    var title: String {
+        switch self {
+        case .quick: AppLanguage.text("快速扫描", "Quick Scan")
+        case .full: AppLanguage.text("全盘扫描", "Full Disk Scan")
+        case .off: AppLanguage.text("关闭", "Off")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .quick:
+            AppLanguage.text("扫描「下载」、游戏文件夹、WinLift 的下载及常用安装位置，以及你添加的文件夹。",
+                             "Checks Downloads, game folders, WinLift’s downloads and common install locations, and any folders you add.")
+        case .full:
+            AppLanguage.text("扫描本机和已挂载外接磁盘上的可读位置。",
+                             "Checks readable locations on local disks and mounted external drives.")
+        case .off:
+            AppLanguage.text("自动扫描已关闭。仍可手动添加 EXE 或导入 Steam 游戏。",
+                             "Automatic scanning is off. You can still add EXEs or import Steam games manually.")
+        }
+    }
+}
+
 enum Theme {
     static let background = Color(red: 0.067, green: 0.075, blue: 0.086)
     static let panel = Color(red: 0.092, green: 0.102, blue: 0.114)
@@ -119,8 +143,14 @@ struct MainView: View {
             if model.section != .diagnostics {
                 Button(AppLanguage.text("导入 Steam 游戏", "Import Steam Games"), action: model.importSteamGames).disabled(model.importing)
                 Menu {
-                    Button(AppLanguage.text("立即扫描磁盘", "Scan Disk Now"), action: model.rescanLibrary)
+                    Picker(AppLanguage.text("自动搜索应用", "Automatically Find Apps"), selection: $model.libraryScanMode) {
+                        ForEach(LibraryScanMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    Divider()
+                    Button(AppLanguage.text("立即扫描", "Scan Now"), action: model.rescanLibrary)
+                        .disabled(model.libraryScanMode == .off)
                     Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
+                        .disabled(model.libraryScanMode == .off)
                 } label: {
                     Image(systemName: "arrow.trianglehead.clockwise")
                         .accessibilityLabel(AppLanguage.text("扫描应用", "Scan Apps"))
@@ -197,6 +227,10 @@ struct MainView: View {
         if !model.search.isEmpty { return AppLanguage.text("换个关键词试试。", "Try a different search.") }
         if model.section == .running { return AppLanguage.text("启动的应用会显示在这里。", "Running apps appear here.") }
         if model.libraryFilter == .hidden { return AppLanguage.text("右键点击卡片可隐藏应用。", "Right-click a card to hide an app.") }
+        if model.libraryScanMode == .off {
+            return AppLanguage.text("自动搜索已关闭。可以拖入 EXE 或手动导入 Steam 游戏。",
+                                    "Automatic search is off. Drop an EXE or import Steam games manually.")
+        }
         if model.libraryFilter == .steam { return AppLanguage.text("完成 SteamSetup 安装后，客户端和已安装的游戏会自动出现。",
                                                                     "Steam and its installed games appear after SteamSetup finishes.") }
         if model.libraryFilter != .all { return AppLanguage.text("此分类暂无应用。", "No apps in this category yet.") }
@@ -397,6 +431,16 @@ private struct EngineSettingsView: View {
                     Picker(AppLanguage.text("界面语言", "Interface Language"), selection: $model.language) {
                         ForEach(AppLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
                     }.pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(AppLanguage.text("自动搜索应用", "Automatically Find Apps"), systemImage: "magnifyingglass").font(.headline)
+                        Picker(AppLanguage.text("自动搜索应用", "Automatically Find Apps"), selection: $model.libraryScanMode) {
+                            ForEach(LibraryScanMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(model.libraryScanMode.detail).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                    }
 
                     VStack(alignment: .leading, spacing: 12) {
                         Label(AppLanguage.text("运行引擎", "Runtime Engine"), systemImage: "shippingbox").font(.headline)

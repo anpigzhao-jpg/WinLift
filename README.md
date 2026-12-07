@@ -8,7 +8,7 @@
 
 ### Features
 
-- **Discover Windows apps and games automatically.** WinLift scans its own folders and readable locations on local disks, including mounted external drives. It detects installed Steam games and Epic manifests in WinLift bottles. Cards show the file path, and the Steam, Epic, Standalone and Hidden filters organize the library.
+- **Choose where WinLift looks for Windows apps and games.** Quick Scan checks Downloads, common game and installation folders, and folders you add. Full Disk Scan checks readable locations on local and mounted external disks. Off stops automatic discovery. You can change modes from the scan menu or Run Settings.
 - **Configure each game.** Choose a Direct3D backend, mouse input path, DX12 frame queue, and Metal HUD settings. DXMT spatial upscaling and experimental FEX JIT caching are available for compatible games.
 - **Record and compare performance.** On macOS with `metalperftrace`, record presented FPS, GPU time, CPU path time, and the interval from GPU completion to presentation. Vulkan frame recording adds P95 and P99 submission intervals. Each benchmark can also store input-to-display latency measured from video.
 - **Tune Vulkan frame pacing.** WinLift can test a frame cap for Vulkan and DX12 games that present through Vulkan, then revert a cap if performance regresses. Low-input-latency mode disables WinLift's wait before presentation.
@@ -69,7 +69,7 @@ Choose **Language** in the menu bar or **Interface Language** in Run Settings to
 
 1. Open WinLift and choose bundled Mach9 or an installed engine in Run Settings.
 2. Windows EXEs appear as the scan finds them. Use **Scan Apps → Add Scan Folder** for another location, or drop a trusted EXE to add it manually. Right-click an installer or other card to hide it. The **Hidden** filter lets you restore it.
-3. Run the Windows `SteamSetup.exe` in WinLift and finish the Steam installation. The Steam client and games installed in it appear automatically. **Import Steam Games** remains available for an immediate Steam refresh.
+3. Run the Windows `SteamSetup.exe` in WinLift and finish the Steam installation. The Steam client and installed games appear when automatic search is on. **Import Steam Games** is available in every scan mode.
 4. Open Performance on a game card and save a profile. Restart Steam through WinLift once after an upgrade to pick up the rule file. Later changes apply the next time the game starts.
 5. For a baseline, choose the profile without automatic frame pacing, save it, and relaunch the game. Use the same route, quality settings, resolution, and refresh rate. Record three runs per profile and compare cold and warm caches separately.
 
@@ -108,7 +108,7 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 ### 能做什么
 
-- **自动发现 Windows 应用和游戏。** WinLift 扫描自己的工作目录和本机磁盘上的可读位置，也会检查已挂载的外接磁盘，以及 WinLift 容器里的 Steam 和 Epic 安装记录。每张卡片显示路径，可按 Steam、Epic、单机／其他和已隐藏筛选。
+- **选择自动搜索范围。** 默认快速扫描「下载」、常用游戏和安装位置，以及你添加的文件夹。全盘扫描会检查本机和已挂载外接磁盘上的可读位置。「关闭」会停止自动搜索。可在应用库的扫描菜单或「运行设置」切换。
 - **为每款游戏配置运行方式。** 可选 Direct3D 后端、鼠标输入路径、DX12 帧队列和 Metal HUD。具备相应后端时，还可尝试 DXMT 空间升频与 FEX JIT 缓存。
 - **记录和对比性能。** 在支持 `metalperftrace` 的 macOS 上，记录实际呈现的 FPS、GPU 时间、CPU 路径时间和 GPU 完成后的呈现时间。Vulkan 逐帧记录可额外计算提交间隔的 P95/P99。可随基准记录录像实测的鼠标到画面延迟。
 - **自动试调 Vulkan 帧间隔。** 对兼容的 Vulkan 和经 Vulkan 呈现的 DX12 游戏，WinLift 会在开启自动调度时试用帧率上限，并在效果退步时撤回。低输入延迟模式会关闭 WinLift 在呈现前加入的限帧等待。
@@ -169,7 +169,7 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 
 1. 打开 WinLift，在「运行设置」选择内置 Mach9 或本机安装的引擎。
 2. Windows EXE 会随着扫描结果陆续出现在应用库。可以通过扫描菜单添加指定文件夹，也可以手动拖入信任的 EXE。右键可隐藏安装器等卡片，之后可在「已隐藏」恢复。
-3. 在 WinLift 启动 Windows 版 `SteamSetup.exe` 并完成安装，Steam 客户端和之后安装的游戏会自动出现。需要立即刷新时，可点「导入 Steam 游戏」。
+3. 在 WinLift 启动 Windows 版 `SteamSetup.exe` 并完成安装。启用自动搜索时，Steam 客户端和已安装的游戏会自动出现。所有扫描模式下都可以手动点「导入 Steam 游戏」。
 4. 打开游戏卡片上的「性能」，保存所需配置。升级后首次使用 Steam 游戏规则时，从 WinLift 重启 Steam。规则随后在游戏下次启动时生效。
 5. 要对比设置，先用「设为无调度基线」，保存并重新启动游戏。固定相同路线、画质、分辨率和刷新率，每套配置录三轮，冷缓存与热缓存分别比较。
 

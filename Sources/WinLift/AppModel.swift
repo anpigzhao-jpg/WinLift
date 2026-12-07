@@ -137,6 +137,21 @@ final class AppModel: ObservableObject {
     @Published var automaticGraphics: Bool {
         didSet { persistSettings() }
     }
+    @Published var libraryScanMode: LibraryScanMode {
+        didSet {
+            guard oldValue != libraryScanMode else { return }
+            persistSettings()
+            libraryScanTask?.cancel()
+            pendingFolderScan = false
+            if libraryScanMode == .off {
+                scanningLibrary = false
+                libraryMaintenance = nil
+                steamInstallWatchers.values.forEach { $0.cancel() }
+            } else {
+                startLibraryDiscovery()
+            }
+        }
+    }
 
     let store: LibraryStore
     private let launcher: WineLauncher
@@ -148,9 +163,9 @@ final class AppModel: ObservableObject {
     private var scanFolders: [String] = []
     private var removedDiscoveries: Set<String> = []
     private var libraryMaintenance: AnyCancellable?
-    private var lastDiskScan = Date.distantPast
-    private var pendingDiskScan = false
-    private var diskScanTask: Task<[AppEntry], Never>?
+    private var lastFolderScan = Date.distantPast
+    private var pendingFolderScan = false
+    private var libraryScanTask: Task<Void, Never>?
     private var steamInstallWatchers: [UUID: Task<Void, Never>] = [:]
     private var workspaceReady = false
     private var outputBuffer: OutputBuffer!
@@ -186,6 +201,7 @@ final class AppModel: ObservableObject {
         bottle = settings.bottle
         autoLaunch = settings.autoLaunch
         automaticGraphics = settings.automaticGraphics ?? true
+        libraryScanMode = settings.libraryScanMode ?? .quick
         scanFolders = settings.scanFolders ?? []
         removedDiscoveries = settings.removedDiscoveries ?? []
         entries = savedEntries
@@ -205,10 +221,7 @@ final class AppModel: ObservableObject {
             timer.resume()
         }
         outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output, archive: false) }
-        refreshLibrary(disk: true)
-        libraryMaintenance = Timer.publish(every: 20, on: .main, in: .default).autoconnect().sink { [weak self] _ in
-            self?.refreshVisibleLibrary()
-        }
+        startLibraryDiscovery()
     }
 
     var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
@@ -322,8 +335,8 @@ final class AppModel: ObservableObject {
             let added = mergeDiscoveries(found)
             if found.isEmpty {
                 errorMessage = entries.contains(where: \.isSteamInstaller)
-                    ? AppLanguage.text("请启动库中的 SteamSetup 并完成安装。WinLift 找到 Steam 后会自动添加卡片。",
-                                       "Launch SteamSetup from the library and finish installing. WinLift adds the Steam card when it finds the client.")
+                    ? AppLanguage.text("请启动库中的 SteamSetup 并完成安装，然后再点「导入 Steam 游戏」。",
+                                       "Launch SteamSetup from the library and finish installing, then choose Import Steam Games again.")
                     : AppLanguage.text("请先将 Windows 版 SteamSetup.exe 添加到 WinLift 并完成安装。",
                                        "Add the Windows SteamSetup.exe to WinLift and finish installing it first.")
                 return
@@ -337,13 +350,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func startLibraryDiscovery() {
+        guard workspaceReady, libraryScanMode != .off else { return }
+        refreshLibrary(includeFolders: true)
+        if libraryMaintenance == nil {
+            libraryMaintenance = Timer.publish(every: 20, on: .main, in: .default).autoconnect().sink { [weak self] _ in
+                self?.refreshVisibleLibrary()
+            }
+        }
+    }
+
     func refreshVisibleLibrary() {
-        let foreground = NSApp.isActive
-        let disk = foreground && Date().timeIntervalSince(lastDiskScan) > 180 && runningCount == 0
-        refreshLibrary(disk: disk, bottles: foreground && runningCount == 0)
+        guard libraryScanMode != .off else { return }
+        let scanFiles = NSApp.isActive && runningCount == 0
+        let scanFolders = scanFiles && Date().timeIntervalSince(lastFolderScan) > 180
+        refreshLibrary(includeFolders: scanFolders, includeWorkspaceFiles: scanFiles)
     }
 
     func chooseScanFolder() {
+        guard libraryScanMode != .off else { return }
         let panel = NSOpenPanel()
         panel.title = AppLanguage.text("选择要自动扫描的文件夹", "Choose a Folder to Scan")
         panel.canChooseFiles = false
@@ -352,45 +377,50 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK else { return }
         scanFolders = Array(Set(scanFolders + panel.urls.map(\.path))).sorted()
         persistSettings()
-        refreshLibrary(disk: true)
+        rescanLibrary()
     }
 
-    func rescanLibrary() { refreshLibrary(disk: true) }
+    func rescanLibrary() { refreshLibrary(includeFolders: true) }
 
-    private func refreshLibrary(disk: Bool = false, bottles: Bool = true) {
-        guard workspaceReady else { return }
-        if scanningLibrary {
-            pendingDiskScan = pendingDiskScan || disk
+    private func refreshLibrary(includeFolders: Bool = false, includeWorkspaceFiles: Bool = true) {
+        let mode = libraryScanMode
+        guard workspaceReady, mode != .off else { return }
+        if libraryScanTask != nil {
+            pendingFolderScan = pendingFolderScan || includeFolders
             return
         }
-        if disk { lastDiskScan = Date() }
+        if includeFolders { lastFolderScan = Date() }
         scanningLibrary = true
         let known = entries
         let extra = scanFolders
         let automatic = automaticGraphics
-        Task { [weak self, store] in
-            let matches = await Task.detached(priority: .background) {
-                let found = LibraryDiscovery.scanWorkspace(store: store, includingFiles: bottles || disk, known: known)
-                return LibraryDiscovery.preparedEntries(found, existing: known, automaticGraphics: automatic, store: store)
-            }.value
-            self?.mergeDiscoveries(matches)
-            if disk, let existing = self?.entries {
-                let scan = Task.detached(priority: .background) {
-                    let roots = extra.map { URL(fileURLWithPath: $0, isDirectory: true) } + LibraryDiscovery.diskFolders()
-                    let found = LibraryDiscovery.scanDisk(roots, store: store, known: existing)
-                    if Task.isCancelled { return [] as [AppEntry] }
-                    return LibraryDiscovery.preparedEntries(found, existing: existing, automaticGraphics: automatic, store: store)
-                }
-                self?.diskScanTask = scan
-                let external = await scan.value
-                self?.diskScanTask = nil
-                if !scan.isCancelled { self?.mergeDiscoveries(external) }
+        libraryScanTask = Task.detached(priority: .background) { [weak self, store] in
+            let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: mode,
+                                                           includingFiles: includeWorkspaceFiles || includeFolders, known: known)
+            let matches = LibraryDiscovery.preparedEntries(workspace, existing: known, automaticGraphics: automatic, store: store)
+            let existing = await self?.applyLibraryScan(matches, mode: mode)
+            if includeFolders, !Task.isCancelled, let existing {
+                let roots = extra.map { URL(fileURLWithPath: $0, isDirectory: true) } + LibraryDiscovery.folders(for: mode)
+                let files = LibraryDiscovery.scanDisk(roots, store: store, known: existing)
+                let external = LibraryDiscovery.preparedEntries(files, existing: existing, automaticGraphics: automatic, store: store)
+                _ = await self?.applyLibraryScan(external, mode: mode)
             }
-            self?.scanningLibrary = false
-            if self?.pendingDiskScan == true {
-                self?.pendingDiskScan = false
-                self?.refreshLibrary(disk: true)
-            }
+            await self?.finishLibraryScan()
+        }
+    }
+
+    private func applyLibraryScan(_ entries: [AppEntry], mode: LibraryScanMode) -> [AppEntry]? {
+        guard !Task.isCancelled, libraryScanMode == mode else { return nil }
+        mergeDiscoveries(entries)
+        return self.entries
+    }
+
+    private func finishLibraryScan() {
+        libraryScanTask = nil
+        scanningLibrary = false
+        if pendingFolderScan {
+            pendingFolderScan = false
+            rescanLibrary()
         }
     }
 
@@ -437,22 +467,24 @@ final class AppModel: ObservableObject {
     }
 
     private func watchSteamInstallation(_ entry: AppEntry) {
-        guard entry.isSteamInstaller, steamInstallWatchers[entry.id] == nil else { return }
-        steamInstallWatchers[entry.id] = Task { [weak self, store] in
-            defer { self?.steamInstallWatchers[entry.id] = nil }
+        guard libraryScanMode != .off, entry.isSteamInstaller, steamInstallWatchers[entry.id] == nil else { return }
+        steamInstallWatchers[entry.id] = Task.detached(priority: .utility) { [weak self, store] in
+            var client: AppEntry?
             for _ in 0..<90 {
-                if Task.isCancelled { return }
-                let client = await Task.detached(priority: .utility) {
-                    let executable = URL(fileURLWithPath: entry.executablePath)
-                    let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
-                    return SteamLibrary.installedClient(in: prefix, store: store)
-                }.value
-                if Task.isCancelled { return }
-                if let client { self?.mergeDiscoveries([client]); return }
-                guard self != nil else { return }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                if Task.isCancelled { break }
+                let executable = URL(fileURLWithPath: entry.executablePath)
+                let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
+                client = SteamLibrary.installedClient(in: prefix, store: store)
+                if client != nil { break }
+                do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
+            await self?.finishSteamWatch(entry.id, client: client)
         }
+    }
+
+    private func finishSteamWatch(_ id: UUID, client: AppEntry?) {
+        steamInstallWatchers[id] = nil
+        if !Task.isCancelled, libraryScanMode != .off, let client { mergeDiscoveries([client]) }
     }
 
     func launch(_ entry: AppEntry) {
@@ -463,8 +495,8 @@ final class AppModel: ObservableObject {
             return
         }
         if !entry.isSteamInstaller {
-            diskScanTask?.cancel()
-            pendingDiskScan = false
+            libraryScanTask?.cancel()
+            pendingFolderScan = false
         }
         if entry.steamGame != nil && !RuntimeDiscovery.isBundledWine(runtime) {
             errorMessage = AppLanguage.text("请在运行设置选择内置 Wine，然后启动 Steam 游戏。", "Select bundled Wine in Run Settings to launch Steam games.")
@@ -763,6 +795,7 @@ final class AppModel: ObservableObject {
         settings.bottle = bottle
         settings.autoLaunch = autoLaunch
         settings.automaticGraphics = automaticGraphics
+        settings.libraryScanMode = libraryScanMode
         settings.scanFolders = scanFolders.isEmpty ? nil : scanFolders
         settings.removedDiscoveries = removedDiscoveries.isEmpty ? nil : removedDiscoveries
         do { try store.saveSettings(settings) }

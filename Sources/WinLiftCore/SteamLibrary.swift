@@ -20,7 +20,8 @@ public enum SteamLibrary {
     }
 
     public static func installedClient(in prefix: URL, store: LibraryStore) -> AppEntry? {
-        guard WorkspacePaths.identifier(in: prefix.lastPathComponent) != nil, store.isBottleReady(prefix) else { return nil }
+        guard !Task.isCancelled, WorkspacePaths.identifier(in: prefix.lastPathComponent) != nil,
+              store.isBottleReady(prefix) else { return nil }
         let defaults = ["Program Files (x86)/Steam/steam.exe", "Program Files/Steam/steam.exe", "Steam/steam.exe"].map {
             prefix.appendingPathComponent("drive_c/\($0)")
         }
@@ -39,6 +40,7 @@ public enum SteamLibrary {
         let keys = [#"software\valve\steam"#, #"software\wow6432node\valve\steam"#]
         var clients: [URL] = []
         for filename in ["user.reg", "system.reg"] {
+            if Task.isCancelled { return [] }
             let file = prefix.appendingPathComponent(filename)
             guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
             defer { try? handle.close() }
@@ -46,6 +48,7 @@ public enum SteamLibrary {
             guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { continue }
             var inSteamKey = false
             for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                if Task.isCancelled { return [] }
                 if line.hasPrefix("[") {
                     let key = line.dropFirst().prefix(while: { $0 != "]" })
                         .replacingOccurrences(of: #"\\"#, with: "\\")
@@ -67,7 +70,7 @@ public enum SteamLibrary {
 
     public static func installedGames(client: AppEntry, store: LibraryStore) -> [AppEntry] {
         let executable = URL(fileURLWithPath: client.executablePath)
-        guard client.steamGame == nil, executable.lastPathComponent.lowercased() == "steam.exe",
+        guard !Task.isCancelled, client.steamGame == nil, executable.lastPathComponent.lowercased() == "steam.exe",
               let prefix = store.initializedBottle(containing: executable) else { return [] }
         let files = FileManager.default
         let steamapps = executable.deletingLastPathComponent().appendingPathComponent("steamapps")
@@ -85,9 +88,10 @@ public enum SteamLibrary {
         var apps = Set<UInt32>()
         var result: [AppEntry] = []
         for library in libraries {
+            if Task.isCancelled { return [] }
             let manifests = (try? files.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)) ?? []
             for manifest in manifests where manifest.pathExtension == "acf" && manifest.lastPathComponent.hasPrefix("appmanifest_") {
-                guard let installed = ValveKeyValues.read(manifest)?.object("AppState"),
+                guard !Task.isCancelled, let installed = ValveKeyValues.read(manifest)?.object("AppState"),
                       let id = installed.string("appid").flatMap(UInt32.init), id > 0, id != 228980,
                       manifest.deletingPathExtension().lastPathComponent == "appmanifest_\(id)",
                       let flags = installed.string("StateFlags").flatMap(UInt32.init), flags & 4 != 0,

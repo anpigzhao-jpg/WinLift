@@ -61,6 +61,7 @@ struct WinLiftApp: App {
                 Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
                 Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
                 Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
+                    .disabled(model.libraryScanMode == .off)
             }
             CommandGroup(replacing: .appSettings) {
                 Button(AppLanguage.text("运行设置…", "Run Settings…")) {

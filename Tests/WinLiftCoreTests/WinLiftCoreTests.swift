@@ -196,6 +196,55 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertTrue(LibraryDiscovery.scanDisk([root], store: store, known: try store.load()).isEmpty)
     }
 
+    func testQuickScanFindsLikelyDownloadsAndInstallLocations() throws {
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        let home = temporary.appendingPathComponent("Home")
+        let prefix = store.bottleURL(for: UUID())
+        let drive = prefix.appendingPathComponent("drive_c")
+        let fixture = try fixture()
+        let files = FileManager.default
+        let locations = [
+            home.appendingPathComponent("Downloads/Setup.exe"),
+            home.appendingPathComponent("Games/Portable.exe"),
+            home.appendingPathComponent("Documents/Project/BuildTool.exe"),
+            store.downloadsDirectory.appendingPathComponent("WinLiftSetup.exe"),
+            drive.appendingPathComponent("Program Files/Game/Installed.exe"),
+            drive.appendingPathComponent("users/user/AppData/Local/Programs/App/PerUser.exe"),
+            drive.appendingPathComponent("RootGame.exe"),
+            drive.appendingPathComponent("users/user/AppData/Local/Temp/Unrelated.exe")
+        ]
+        for location in locations {
+            try files.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.copyItem(at: fixture, to: location)
+        }
+        try Data().write(to: prefix.appendingPathComponent("system.reg"))
+        try Data().write(to: prefix.appendingPathComponent(".winlift-ready"))
+
+        let quick = LibraryDiscovery.scanDisk(LibraryDiscovery.folders(for: .quick, home: home), store: store, known: [])
+        XCTAssertEqual(Set(quick.map(\.name)), ["Setup", "Portable"])
+        XCTAssertTrue(LibraryDiscovery.scanDisk([home], store: store, known: []).contains { $0.name == "BuildTool" })
+        let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: .quick)
+        XCTAssertEqual(Set(workspace.map(\.name)), ["WinLiftSetup", "Installed", "PerUser", "RootGame"])
+        XCTAssertTrue(LibraryDiscovery.scanWorkspace(store: store, mode: .full).contains { $0.name == "Unrelated" })
+        XCTAssertTrue(LibraryDiscovery.scanWorkspace(store: store, mode: .off).isEmpty)
+        XCTAssertTrue(LibraryDiscovery.folders(for: .off, home: home).isEmpty)
+    }
+
+    func testScanModePersistsAndOldSettingsRemainReadable() throws {
+        let store = LibraryStore(root: temporary)
+        try FileManager.default.createDirectory(at: store.configurationDirectory, withIntermediateDirectories: true)
+        let settingsFile = store.configurationDirectory.appendingPathComponent("settings.json")
+        try Data(#"{"runtimeID":"","customPath":"","bottle":"","autoLaunch":false}"#.utf8).write(to: settingsFile)
+        var settings = try store.loadSettings()
+        XCTAssertNil(settings.libraryScanMode)
+        XCTAssertFalse(settings.autoLaunch)
+        for mode in LibraryScanMode.allCases {
+            settings.libraryScanMode = mode
+            try store.saveSettings(settings)
+            XCTAssertEqual(try store.loadSettings().libraryScanMode, mode)
+        }
+    }
+
     func testWorkspaceMigrationPreservesSteamDataAfterMovingMainFolder() throws {
         let legacy = temporary.appendingPathComponent("Legacy")
         let id = UUID()
