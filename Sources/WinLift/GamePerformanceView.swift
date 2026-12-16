@@ -36,13 +36,30 @@ struct GamePerformanceView: View {
     private var validInput: Bool { draft.input.isEmpty || inputValue.map { $0.isFinite && $0 > 0 && $0 < 2000 } == true }
     private var recording: Bool { model.benchmarkID == entry.id }
 
+    private var matchingRuns: [BenchmarkRun] {
+        runs.filter { $0.scene == sceneLabel && $0.condition == draft.condition && $0.duration == draft.seconds }
+    }
+
     private var comparison: [BenchmarkChoice] {
-        let candidates = runs.filter { $0.scene == sceneLabel && $0.condition == draft.condition
-            && $0.duration == draft.seconds && $0.engine == model.activeEngineKey }
+        let candidates = matchingRuns.filter { $0.engine == model.activeEngineKey }
         guard let resolution = candidates.first?.metrics else { return [] }
         return BenchmarkChoice.ranked(candidates.filter {
             $0.metrics.width == resolution.width && $0.metrics.height == resolution.height
         })
+    }
+
+    private var toolkitComparison: (mach9: BenchmarkChoice, toolkit: BenchmarkChoice)? {
+        guard let reference = matchingRuns.first(where: { $0.engineKind == .gamePortingToolkit }),
+              let width = reference.metrics.width, let height = reference.metrics.height else { return nil }
+        let candidates = matchingRuns.filter {
+            $0.metrics.width == width && $0.metrics.height == height
+                && $0.configuration == reference.configuration
+                && ($0.engine == model.bundledEngineKey || $0.engine == reference.engine)
+        }
+        let choices = BenchmarkChoice.ranked(candidates)
+        guard let mach9 = choices.first(where: { $0.run.engine == model.bundledEngineKey }), mach9.medianFPS > 0,
+              let toolkit = choices.first(where: { $0.run.engine == reference.engine }) else { return nil }
+        return (mach9, toolkit)
     }
 
     var body: some View {
@@ -100,6 +117,11 @@ struct GamePerformanceView: View {
                 Toggle(AppLanguage.text("Vulkan 自动调度", "Vulkan Adaptive Pacing"), isOn: fields.adaptive).disabled(!model.adaptiveAvailable)
                 Toggle(AppLanguage.text("Vulkan 逐帧记录", "Vulkan Frame Recording"), isOn: fields.settings.vulkanTiming).disabled(!model.adaptiveAvailable)
             }.controlSize(.small)
+            if draft.settings.queue == .one {
+                Text(AppLanguage.text("单帧队列适用于内置引擎的 DX12。重负载场景可能需要两帧队列来维持帧率。",
+                                      "The one-frame queue applies to bundled DX12. Heavy scenes may need two frames to sustain FPS."))
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
             adaptiveOptions
             HStack(spacing: 18) {
                 Toggle("Metal HUD", isOn: fields.settings.metalHUD)
@@ -174,6 +196,14 @@ struct GamePerformanceView: View {
                 Text(recording || model.benchmarkID == nil ? model.benchmarkMessage : "").font(.caption)
                     .foregroundStyle(Theme.muted)
             }
+            if let pair = toolkitComparison {
+                let mach9 = decimal(pair.mach9.medianFPS)
+                let toolkit = decimal(pair.toolkit.medianFPS)
+                let percentage = decimal(100 * pair.toolkit.medianFPS / pair.mach9.medianFPS)
+                Text(AppLanguage.text("Mach9 \(mach9) FPS · GPTK \(toolkit) FPS · GPTK 为 Mach9 的 \(percentage)%",
+                                      "Mach9 \(mach9) FPS · GPTK \(toolkit) FPS · GPTK at \(percentage)% of Mach9"))
+                    .font(.caption.monospacedDigit())
+            }
             if let best = comparison.first, comparison.count > 1 {
                 HStack {
                     let result = "\(best.run.configuration.settings.backend.title) · \(decimal(best.medianFPS)) FPS"
@@ -211,7 +241,8 @@ struct GamePerformanceView: View {
             ForEach(runs.prefix(10)) { run in
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text("\(run.scene) · \(run.configuration.settings.backend.title) · \(run.condition.title)")
+                        let backend = run.engineKind == .gamePortingToolkit ? nil : run.configuration.settings.backend.title
+                        Text([run.scene, run.engineName, backend, run.condition.title].compactMap { $0 }.joined(separator: " · "))
                             .font(.system(size: 12, weight: .medium))
                         Spacer()
                         Text("\(run.metrics.fps, specifier: "%.1f") FPS").monospacedDigit()

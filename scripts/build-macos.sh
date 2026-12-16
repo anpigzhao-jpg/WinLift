@@ -126,6 +126,12 @@ cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 chmod 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 chmod 644 "$APP/Contents/Info.plist" "$APP/Contents/Resources/"*
 if [ -n "$WINE_RUNTIME" ]; then
+  WINE_MINIMUM_OS="$(xcrun vtool -show-build -arch arm64 "$WINE_RUNTIME/bin/wine" | awk '$1 == "minos" { print $2; exit }')"
+  if [[ ! "$WINE_MINIMUM_OS" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Could not read the Mach9 loader's minimum macOS version." >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Add :WinLiftEngineMinimumOS string $WINE_MINIMUM_OS" "$APP/Contents/Info.plist"
   ditto "$WINE_RUNTIME" "$APP/Contents/Resources/wine"
   bash "$ROOT/scripts/bundle-windows-fonts.sh" "$APP/Contents/Resources/WindowsFonts"
   if [ -n "$VULKAN_HEADERS" ]; then

@@ -34,20 +34,28 @@ public enum WorkspacePaths {
     public static var caches: URL { LibraryStore().cacheDirectory }
 
     public static func renderingCache(for entry: AppEntry, runtime: WineRuntime, root: URL = WorkspacePaths.root) -> URL {
-        LibraryStore(root: root).cacheDirectory.appendingPathComponent("Rendering", isDirectory: true)
-            .appendingPathComponent(namedFolder(entry.name, id: entry.id), isDirectory: true)
-            .appendingPathComponent(engineKey(for: runtime), isDirectory: true)
+        let parent = LibraryStore(root: root).cacheDirectory.appendingPathComponent("Rendering", isDirectory: true)
+        let proposed = parent.appendingPathComponent(namedFolder(entry.name, id: entry.id), isDirectory: true)
+        let files = FileManager.default
+        let folder: URL
+        if files.fileExists(atPath: proposed.path) {
+            folder = proposed
+        } else {
+            let previous = try? files.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                .first { identifier(in: $0.lastPathComponent) == entry.id }
+            folder = previous ?? proposed
+        }
+        return folder.appendingPathComponent(engineKey(for: runtime), isDirectory: true)
     }
 
     static func namedFolder(_ name: String, id: UUID) -> String {
-        let safeName = String(asciiName(name, fallback: "").prefix(42))
+        let safeName = String(asciiName(name, fallback: "App").prefix(42))
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        return safeName.isEmpty ? id.uuidString : "\(safeName)-\(id.uuidString)"
+        return "\(safeName)-\(id.uuidString)"
     }
 
     static func asciiName(_ name: String, fallback: String) -> String {
-        let latin = name.applyingTransform(.toLatin, reverse: false) ?? name
-        let plain = latin.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        let plain = name.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
         let cleaned = plain.replacingOccurrences(of: #"[^A-Za-z0-9._ ()-]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: ". -"))
         guard !cleaned.isEmpty,
@@ -59,10 +67,17 @@ public enum WorkspacePaths {
     static func identifier(in name: String) -> UUID? { UUID(uuidString: String(name.suffix(36))) }
 
     public static func engineKey(for runtime: WineRuntime) -> String {
-        let values = try? runtime.executableURL.resolvingSymlinksInPath()
-            .resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let metadata = Bundle.main.infoDictionary?["WinLiftEngineRevision"] as? String
-        let runtimeVersion = metadata ?? "\(values?.fileSize ?? 0)-\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        let binary = runtime.executableURL.resolvingSymlinksInPath()
+        let values = try? binary.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let revision = "\(values?.fileSize ?? 0)-\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        let runtimeVersion: String
+        if RuntimeDiscovery.isBundledWine(runtime) {
+            runtimeVersion = (Bundle.main.infoDictionary?["WinLiftEngineRevision"] as? String) ?? revision
+        } else {
+            let graphics = RuntimeDiscovery.toolkitLibrary(for: runtime.executableURL)
+                .flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) }
+            runtimeVersion = "\(runtime.kind.rawValue)|\(binary.path)|\(revision)|\(graphics?.fileSize ?? 0)-\(graphics?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        }
         let input = "\(runtimeVersion)|\(hostFingerprint)"
         var value: UInt64 = 14695981039346656037
         for byte in input.utf8 { value = (value ^ UInt64(byte)) &* 1099511628211 }

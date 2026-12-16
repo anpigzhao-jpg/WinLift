@@ -245,6 +245,12 @@ final class WinLiftCoreTests: XCTestCase {
         }
     }
 
+    func testAutomaticLibraryScanIntervals() {
+        XCTAssertEqual(LibraryScanMode.quick.automaticRefreshInterval, 600)
+        XCTAssertEqual(LibraryScanMode.full.automaticRefreshInterval, 1_800)
+        XCTAssertNil(LibraryScanMode.off.automaticRefreshInterval)
+    }
+
     func testWorkspaceMigrationPreservesSteamDataAfterMovingMainFolder() throws {
         let legacy = temporary.appendingPathComponent("Legacy")
         let id = UUID()
@@ -360,6 +366,8 @@ final class WinLiftCoreTests: XCTestCase {
         try Data("user font".utf8).write(to: existing)
 
         let pack = WineFontPack(directory: fonts)
+        try pack.stageFonts(in: prefix)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: windowsFonts.appendingPathComponent("new.otf").path))
         XCTAssertThrowsError(try pack.install(in: prefix) { $0.first == "reg.exe" ? 1 : 0 })
         XCTAssertTrue(try pack.install(in: prefix) { arguments in
             if arguments.first == "rundll32.exe" {
@@ -373,6 +381,22 @@ final class WinLiftCoreTests: XCTestCase {
         })
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
         XCTAssertEqual(try String(contentsOf: windowsFonts.appendingPathComponent("new.otf"), encoding: .utf8), "new font")
+    }
+
+    func testManagedEnglishNamesReuseAnExistingRenderingCache() throws {
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        let exe = try fixture(name: "龙之信条.exe")
+        let entry = try store.makeEntry(for: exe)
+        let imported = try store.importExecutable(exe)
+        XCTAssertEqual(imported.name, "龙之信条")
+        XCTAssertEqual(URL(fileURLWithPath: imported.executablePath).lastPathComponent, "Setup.exe")
+        XCTAssertEqual(WorkspacePaths.namedFolder(entry.name, id: entry.id), "App-\(entry.id.uuidString)")
+
+        let runtime = try fakeRuntime()
+        let existing = store.cacheDirectory.appendingPathComponent("Rendering/Long Zhi Xin Tiao-\(entry.id.uuidString)")
+        try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
+        let cache = WorkspacePaths.renderingCache(for: entry, runtime: runtime, root: store.root)
+        XCTAssertEqual(cache.deletingLastPathComponent().standardizedFileURL.path, existing.standardizedFileURL.path)
     }
 
     func testCrossOverUsesExistingBottleWithoutWinePrefixOrGraphicsOverrides() throws {
@@ -503,6 +527,32 @@ final class WinLiftCoreTests: XCTestCase {
         }
         wait(for: [done], timeout: 1.5)
         wait(for: [child], timeout: 3)
+    }
+
+    func testToolkitDiscoveryAndLaunchKeepTheMach9BottleSeparate() throws {
+        let root = temporary.appendingPathComponent("Toolkit App")
+        let binary = root.appendingPathComponent("bin/wine64")
+        let library = root.appendingPathComponent("lib/external/D3DMetal.framework/Versions/A/D3DMetal")
+        let files = FileManager.default
+        try files.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createDirectory(at: library.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try script("#!/bin/sh\nexit 0\n", at: binary)
+        XCTAssertNil(RuntimeDiscovery.toolkitExecutable(in: root))
+        try Data().write(to: library)
+        XCTAssertEqual(RuntimeDiscovery.toolkitExecutable(in: root)?.path, binary.path)
+        let runtime = try XCTUnwrap(RuntimeDiscovery.discover(customPath: binary.path).first)
+        XCTAssertEqual(runtime.kind, .gamePortingToolkit)
+
+        let store = LibraryStore(root: temporary.appendingPathComponent("Workspace"))
+        let entry = try store.makeEntry(for: fixture())
+        let mach9 = try LaunchPlan.make(entry: entry, runtime: fakeRuntime(), bottle: nil, store: store)
+        let toolkit = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store)
+        XCTAssertNotEqual(toolkit.prefix, mach9.prefix)
+        XCTAssertEqual(toolkit.prefix?.deletingLastPathComponent().lastPathComponent, "GPTK")
+        XCTAssertEqual(toolkit.environment["WINEPREFIX"], toolkit.prefix?.path)
+        XCTAssertEqual(toolkit.preparation?.arguments, ["wineboot", "--init"])
+        XCTAssertEqual(toolkit.arguments, [entry.executablePath])
+        XCTAssertNotEqual(WorkspacePaths.engineKey(for: runtime), WorkspacePaths.engineKey(for: try fakeRuntime()))
     }
 
     private func fixture(name: String = "test.exe", architecture: PEArchitecture = .x64, dll: Bool = false) throws -> URL {

@@ -15,11 +15,11 @@ private extension LibraryScanMode {
     var detail: String {
         switch self {
         case .quick:
-            AppLanguage.text("扫描「下载」、游戏文件夹、WinLift 的下载及常用安装位置，以及你添加的文件夹。",
-                             "Checks Downloads, game folders, WinLift’s downloads and common install locations, and any folders you add.")
+            AppLanguage.text("在前台约每 10 分钟检查下载、常用游戏位置和你添加的文件夹。",
+                             "Checks Downloads, common game locations, and added folders about every 10 minutes while in front.")
         case .full:
-            AppLanguage.text("扫描本机和已挂载外接磁盘上的可读位置。",
-                             "Checks readable locations on local disks and mounted external drives.")
+            AppLanguage.text("在前台约每 30 分钟检查本机和外接磁盘上的可读位置。",
+                             "Checks readable locations on local and external disks about every 30 minutes while in front.")
         case .off:
             AppLanguage.text("自动扫描已关闭。仍可手动添加 EXE 或导入 Steam 游戏。",
                              "Automatic scanning is off. You can still add EXEs or import Steam games manually.")
@@ -28,12 +28,12 @@ private extension LibraryScanMode {
 }
 
 enum Theme {
-    static let background = Color(red: 0.067, green: 0.075, blue: 0.086)
-    static let panel = Color(red: 0.092, green: 0.102, blue: 0.114)
-    static let card = Color(red: 0.115, green: 0.129, blue: 0.145)
-    static let accent = Color(red: 1, green: 0.48, blue: 0.28)
-    static let muted = Color(red: 0.54, green: 0.59, blue: 0.64)
-    static let line = Color.white.opacity(0.075)
+    static let background = Color(red: 0.073, green: 0.083, blue: 0.101)
+    static let panel = Color(red: 0.092, green: 0.105, blue: 0.127)
+    static let card = Color(red: 0.125, green: 0.140, blue: 0.165)
+    static let accent = Color(red: 1, green: 0.58, blue: 0.38)
+    static let muted = Color(red: 0.69, green: 0.73, blue: 0.78)
+    static let line = Color.white.opacity(0.095)
 }
 
 @MainActor
@@ -56,7 +56,7 @@ struct MainView: View {
                 header
                 if model.section == .diagnostics { diagnostics }
                 else { library }
-                dropBar
+                if model.section == .all { dropBar }
             }
         }
         .background(Theme.background)
@@ -79,23 +79,18 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.up.forward.square.fill")
-                    .font(.system(size: 30)).foregroundStyle(Theme.accent)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(AppLanguage.text("轻启", "WinLift")).font(.system(size: 21, weight: .semibold))
-                    Text("WINLIFT").font(.system(size: 9, weight: .medium, design: .monospaced)).tracking(2).foregroundStyle(Theme.muted)
-                }
-            }.padding(.top, 34).padding(.bottom, 38).padding(.horizontal, 24)
+                    .font(.system(size: 24, weight: .medium)).foregroundStyle(Theme.accent)
+                Text("WinLift").font(.system(size: 21, weight: .semibold))
+            }.padding(.top, 34).padding(.bottom, 28).padding(.horizontal, 23)
 
-            Text(AppLanguage.text("工作空间", "Workspace")).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.muted)
-                .padding(.leading, 24).padding(.bottom, 12)
             ForEach(LibrarySection.allCases) { section in
                 Button { model.section = section } label: {
                     HStack(spacing: 11) {
                         Image(systemName: section.symbol).font(.system(size: 15)).frame(width: 19)
-                        Text(section.title).font(.system(size: 13, weight: .medium))
+                        Text(section.title).font(.system(size: 14, weight: .medium))
                         Spacer()
                         if section == .running && model.runningCount > 0 {
-                            Text("\(model.runningCount)").font(.system(size: 10, design: .monospaced))
+                            Text("\(model.runningCount)").font(.system(size: 12)).monospacedDigit()
                         }
                     }
                     .foregroundStyle(model.section == section ? Theme.accent : Color.secondary)
@@ -109,7 +104,7 @@ struct MainView: View {
             Spacer()
             Button { model.openFolder(model.store.root) } label: {
                 Label(AppLanguage.text("WinLift 主文件夹", "WinLift Folder"), systemImage: "folder")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
@@ -119,29 +114,35 @@ struct MainView: View {
                 HStack(spacing: 9) {
                     Circle().fill(model.runtime == nil ? Theme.accent : Color.green).frame(width: 6, height: 6)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(model.runtime?.name ?? AppLanguage.text("配置运行引擎", "Configure Engine")).font(.system(size: 11, weight: .medium)).lineLimit(1)
-                        Text(model.runtime == nil ? AppLanguage.text("点击完成首次设置", "Complete First-Time Setup") : AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 10)).foregroundStyle(Theme.muted)
+                        Text(AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 13, weight: .medium))
+                        if let runtime = model.runtime {
+                            Text(model.lowLatencyAvailable ? AppLanguage.text("内置 Wine", "Bundled Wine") : runtime.name)
+                                .font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1).help(runtime.name)
+                        }
                     }
                     Spacer()
                     Image(systemName: "slider.horizontal.3").font(.system(size: 12)).foregroundStyle(Theme.muted)
                 }
                 .padding(20)
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).disabled(model.workspaceOpening)
         }
         .frame(width: 194).background(Theme.panel)
     }
 
     private var header: some View {
         HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.section.title).font(.system(size: 25, weight: .semibold))
-                Text(model.section == .diagnostics ? AppLanguage.text("进程日志与运行环境", "Process logs and runtime information") : AppLanguage.text("\(model.entries.count) 个应用  /  \(model.runningCount) 个运行中", "Apps \(model.entries.count)  /  Running \(model.runningCount)"))
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.section.title).font(.system(size: 26, weight: .semibold))
+                if model.section == .all && !model.workspaceOpening {
+                    Text(AppLanguage.text("\(model.entries.count) 个应用", "\(model.entries.count) apps"))
+                        .font(.system(size: 13)).foregroundStyle(Theme.muted)
+                }
             }
             Spacer()
             if model.section != .diagnostics {
-                Button(AppLanguage.text("导入 Steam 游戏", "Import Steam Games"), action: model.importSteamGames).disabled(model.importing)
+                Button(AppLanguage.text("导入 Steam 游戏", "Import Steam Games"), action: model.importSteamGames)
+                    .disabled(model.importing || model.workspaceOpening)
                 Menu {
                     Picker(AppLanguage.text("自动搜索应用", "Automatically Find Apps"), selection: $model.libraryScanMode) {
                         ForEach(LibraryScanMode.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -156,11 +157,15 @@ struct MainView: View {
                         .accessibilityLabel(AppLanguage.text("扫描应用", "Scan Apps"))
                 }
                 .menuStyle(.borderedButton)
+                .fixedSize()
                 .help(AppLanguage.text("扫描应用", "Scan Apps"))
+                .disabled(model.workspaceOpening)
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                    TextField(AppLanguage.text("搜索应用", "Search apps"), text: $model.search).textFieldStyle(.plain)
-                }.font(.system(size: 12)).padding(10).frame(width: 155)
+                    let title = AppLanguage.text("搜索应用", "Search apps")
+                    TextField(title, text: $model.search, prompt: Text(title).foregroundColor(Theme.muted))
+                        .textFieldStyle(.plain)
+                }.font(.system(size: 13)).padding(9).frame(width: 145)
                     .background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 8))
                 Button(action: model.chooseFiles) {
                     Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
@@ -174,6 +179,21 @@ struct MainView: View {
 
     private var library: some View {
         VStack(spacing: 0) {
+            if model.workspaceOpening {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(AppLanguage.text("正在打开应用库", "Opening Library"))
+                        .font(.system(size: 14)).foregroundStyle(Theme.muted)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                libraryContents
+            }
+        }
+    }
+
+    private var libraryContents: some View {
+        VStack(spacing: 0) {
+            let visibleEntries = model.filteredEntries
             if model.section == .all {
                 HStack(spacing: 8) {
                     Picker(AppLanguage.text("应用分类", "App Category"), selection: $model.libraryFilter) {
@@ -187,30 +207,29 @@ struct MainView: View {
                         ProgressView().controlSize(.mini)
                         Text(AppLanguage.text("正在扫描应用", "Scanning for apps")).foregroundStyle(Theme.muted)
                     }
-                }.font(.system(size: 11)).padding(.horizontal, 30)
+                }.font(.system(size: 12)).padding(.horizontal, 30)
             }
 
-            if model.filteredEntries.isEmpty {
+            if visibleEntries.isEmpty {
                 Spacer()
                 VStack(spacing: 14) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 23).fill(Theme.accent.opacity(0.08)).frame(width: 86, height: 86)
+                        RoundedRectangle(cornerRadius: 15).fill(Theme.accent.opacity(0.09)).frame(width: 58, height: 58)
                         Image(systemName: model.section == .running ? "play.rectangle" : "arrow.down.app")
-                            .font(.system(size: 34, weight: .light)).foregroundStyle(Theme.accent)
+                            .font(.system(size: 24, weight: .medium)).foregroundStyle(Theme.accent)
                     }.padding(.bottom, 5)
                     Text(emptyTitle).font(.system(size: 22, weight: .medium))
-                    Text(emptyDetail).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    Text(emptyDetail).font(.system(size: 13)).foregroundStyle(Theme.muted)
                         .multilineTextAlignment(.center).lineSpacing(6)
                     if model.entries.isEmpty {
                         Button(AppLanguage.text("选择 EXE 文件", "Choose EXE"), action: model.chooseFiles).buttonStyle(.borderedProminent).padding(.top, 8)
-                        Text(AppLanguage.text("支持 x86 / x64 EXE · 兼容性由运行引擎决定", "Supports x86 and x64 EXEs. Compatibility depends on the engine.")).font(.system(size: 10)).foregroundStyle(Theme.muted)
                     }
                 }
                 Spacer()
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: model.language == .english ? 245 : 220), spacing: 16)], spacing: 16) {
-                        ForEach(model.filteredEntries) { entry in ApplicationCard(entry: entry, model: model) }
+                        ForEach(visibleEntries) { entry in ApplicationCard(entry: entry, model: model) }
                     }.padding(30)
                 }
             }
@@ -246,14 +265,16 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(dropTargeted ? AppLanguage.text("松开即可添加", "Release to Add") : AppLanguage.text("拖入 .exe 文件", "Drop an .exe File"))
                     .font(.system(size: 13, weight: .medium))
-                Text(model.importing ? AppLanguage.text("正在导入应用…", "Importing apps…")
-                     : AppLanguage.text("安装器收入下载目录，环境按程序保留", "Installers go in Downloads. Each app keeps its environment."))
-                    .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                if model.importing {
+                    Text(AppLanguage.text("正在导入应用…", "Importing apps…"))
+                        .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                }
             }
             Spacer()
-            Toggle(AppLanguage.text("添加后运行", "Run After Adding"), isOn: $model.autoLaunch).toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
+            Toggle(AppLanguage.text("添加后运行", "Run After Adding"), isOn: $model.autoLaunch)
+                .toggleStyle(.switch).controlSize(.small).font(.system(size: 12)).disabled(model.workspaceOpening)
         }
-        .padding(20)
+        .padding(.horizontal, 15).padding(.vertical, 11)
         .background(dropTargeted ? Theme.accent.opacity(0.10) : Theme.panel)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(dropTargeted ? Theme.accent : Theme.line, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
@@ -271,7 +292,7 @@ struct MainView: View {
             }.font(.system(size: 11))
             ScrollView {
                 Text(model.logs.isEmpty ? AppLanguage.text("尚无运行日志。添加并启动一个 EXE 后，日志会出现在这里。", "Launch an EXE to see its logs here.") : model.logs.joined(separator: "\n"))
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Theme.muted).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
             }.background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 10))
@@ -301,61 +322,52 @@ private struct ApplicationCard: View {
     let entry: AppEntry
     @ObservedObject var model: AppModel
     private var state: AppRunState? { model.states[entry.id] }
+    private var title: String { entry.isSteamClient ? "Steam" : entry.name }
+    private var symbol: String {
+        switch entry.librarySource {
+        case .steam: entry.isSteamInstaller ? "arrow.down.to.line" : "gamecontroller"
+        case .epic: "shippingbox"
+        case .standalone: "app"
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            HStack {
-                Image(systemName: entry.isSteamClient ? "gamecontroller.fill" : "app.fill")
-                    .font(.system(size: 29, weight: .light)).foregroundStyle(Theme.muted)
-                Spacer()
-                Text(entry.steamGame.map { "Steam · \($0.appID)" } ?? entry.architecture.displayName)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Theme.muted).padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(Color.white.opacity(0.04)).clipShape(Capsule())
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                Text(entry.isSteamClient ? "Steam" : entry.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                Text(entry.libraryPath).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
-                    .lineLimit(1).truncationMode(.middle).help(entry.libraryPath)
-            }
-            if model.lowLatencyAvailable || entry.lowInputLatency == true {
-                Toggle(AppLanguage.text("低输入延迟", "Low Input Latency"), isOn: Binding(
-                    get: { entry.lowInputLatency == true },
-                    set: { model.setLowInputLatency($0, for: entry) }
-                ))
-                .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
-                .disabled(state?.active == true || !model.lowLatencyAvailable)
-                .help(AppLanguage.text("下次从 WinLift 启动时生效。取消调度限帧等待，内置 DX12 后端尝试缩短帧队列。", "Applies on the next launch. Skips frame cap waits and lets the bundled DX12 backend shorten its frame queue."))
-            }
-            if model.adaptiveAvailable || entry.adaptivePerformance == true {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle(entry.lowInputLatency == true ? AppLanguage.text("帧时间监测（Vulkan / DX12）", "Frame Timing (Vulkan / DX12)") : AppLanguage.text("自动调度（Vulkan / DX12）", "Adaptive Pacing (Vulkan / DX12)"), isOn: Binding(
-                        get: { entry.adaptivePerformance == true },
-                        set: { model.setAdaptivePerformance($0, for: entry) }
-                    ))
-                    .toggleStyle(.switch).controlSize(.mini).font(.system(size: 10))
-                    .disabled(state?.active == true || !model.adaptiveAvailable)
-                    .help(entry.lowInputLatency == true ? AppLanguage.text("监测 FPS 和帧间隔。", "Tracks FPS and frame intervals.")
-                          : AppLanguage.text("运行时监测帧间隔，试调帧率上限，并按游戏保存验证过的设置。", "Tracks frame intervals, tries frame caps and saves settings that improve pacing for each game."))
-                    if let sample = model.performance[entry.id] {
-                        let limit = sample.frameLimit.map { AppLanguage.text(" · 上限 \($0)", " · Cap \($0)") } ?? ""
-                        Text("\(sample.framesPerSecond, specifier: "%.0f") FPS · P95 \(sample.p95Milliseconds, specifier: "%.1f") ms\(limit)")
-                            .font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
-                        Text(pacingStatus(sample.phase)).font(.system(size: 10)).foregroundStyle(Theme.muted)
-                    } else if (entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true),
-                              state?.active == true {
-                        Text(AppLanguage.text("等待 Vulkan 帧数据", "Waiting for Vulkan Frames")).font(.system(size: 10)).foregroundStyle(Theme.muted)
-                    }
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium)).foregroundStyle(Theme.accent)
+                    .frame(width: 37, height: 37)
+                    .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1).help(title)
+                    Text(entry.steamGame.map { "Steam · \($0.appID)" } ?? entry.architecture.displayName)
+                        .font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
+                Spacer(minLength: 0)
             }
+            Text(entry.libraryPath).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                .lineLimit(1).truncationMode(.middle).help(entry.libraryPath)
+
+            if let sample = model.performance[entry.id] {
+                let limit = sample.frameLimit.map { AppLanguage.text(" · 上限 \($0)", " · Cap \($0)") } ?? ""
+                Text("\(sample.framesPerSecond, specifier: "%.0f") FPS · P95 \(sample.p95Milliseconds, specifier: "%.1f") ms\(limit)")
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.muted).help(pacingStatus(sample.phase))
+            } else if (entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true),
+                      state?.active == true {
+                Text(AppLanguage.text("等待 Vulkan 帧数据", "Waiting for Vulkan Frames"))
+                    .font(.system(size: 12)).foregroundStyle(Theme.muted)
+            }
+
             HStack {
-                HStack(spacing: 5) {
-                    Circle().fill(state?.failed == true ? Theme.accent : state?.active == true ? Color.green : Theme.muted).frame(width: 5, height: 5)
-                    Text(state?.label ?? AppLanguage.text("待启动", "Ready")).lineLimit(1)
-                }.font(.system(size: 10)).foregroundStyle(Theme.muted)
-                Spacer()
+                if let state {
+                    HStack(spacing: 5) {
+                        Circle().fill(state.failed ? Theme.accent : state.active ? Color.green : Theme.muted).frame(width: 6, height: 6)
+                        Text(state.label).lineLimit(1)
+                    }.font(.system(size: 12)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 4)
                 Button(AppLanguage.text("性能", "Performance")) { model.showPerformance(entry) }
-                    .font(.system(size: 11)).buttonStyle(.bordered)
+                    .buttonStyle(.bordered)
                 if state?.active == true {
                     if model.canShowSteamWindow(entry) {
                         Button { model.showSteamWindow(entry) } label: {
@@ -369,14 +381,26 @@ private struct ApplicationCard: View {
                         .buttonStyle(.bordered)
                         .help(AppLanguage.text("停止启动进程；部分子进程可能需要在应用中退出", "Stop the launcher process. Some child processes may need to be closed in the app."))
                 } else {
-                    Button { model.launch(entry) } label: {
-                        HStack(spacing: 5) { Text(AppLanguage.text("启动", "Launch")); Image(systemName: "arrow.up.right") }.font(.system(size: 11, weight: .medium))
-                    }.buttonStyle(.bordered).tint(Theme.accent)
+                    Button(AppLanguage.text("启动", "Launch")) { model.launch(entry) }
+                        .buttonStyle(.borderedProminent)
                 }
-            }
-        }.padding(18).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 12))
+            }.font(.system(size: 12, weight: .medium))
+        }.padding(15).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line))
             .contextMenu {
+                if model.lowLatencyAvailable {
+                    Toggle(AppLanguage.text("低输入延迟", "Low Input Latency"), isOn: Binding(
+                        get: { entry.lowInputLatency == true },
+                        set: { model.setLowInputLatency($0, for: entry) }
+                    )).disabled(state?.active == true)
+                }
+                if model.adaptiveAvailable {
+                    Toggle(AppLanguage.text("Vulkan 自动调度", "Vulkan Adaptive Pacing"), isOn: Binding(
+                        get: { entry.adaptivePerformance == true },
+                        set: { model.setAdaptivePerformance($0, for: entry) }
+                    )).disabled(state?.active == true)
+                }
+                if model.lowLatencyAvailable || model.adaptiveAvailable { Divider() }
                 Button(entry.isHidden == true ? AppLanguage.text("取消隐藏", "Unhide") : AppLanguage.text("隐藏", "Hide")) {
                     model.setHidden(entry.isHidden != true, for: entry)
                 }
@@ -413,11 +437,7 @@ private struct EngineSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 23, weight: .semibold))
-                    Text(AppLanguage.text("轻启负责启动，运行引擎负责兼容与图形转译。", "The engine runs Windows apps and translates their graphics."))
-                        .font(.system(size: 12)).foregroundStyle(Theme.muted)
-                }
+                Text(AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 23, weight: .semibold))
                 Spacer()
                 if !model.pendingLaunchIDs.isEmpty {
                     Button(AppLanguage.text("仅添加", "Add Only")) { model.pendingLaunchIDs.removeAll(); dismiss() }
@@ -439,7 +459,7 @@ private struct EngineSettingsView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        Text(model.libraryScanMode.detail).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                        Text(model.libraryScanMode.detail).font(.system(size: 12)).foregroundStyle(Theme.muted)
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
@@ -452,17 +472,23 @@ private struct EngineSettingsView: View {
                                 ForEach(model.runtimes) { runtime in Text(runtime.name).tag(runtime.id) }
                             }
                             if let runtime = model.runtime {
-                                Text(runtime.executableURL.path).font(.system(size: 10, design: .monospaced))
+                                Text(runtime.executableURL.path).font(.system(size: 12))
                                     .foregroundStyle(Theme.muted).textSelection(.enabled)
                             }
                         }
                         HStack {
                             Button(AppLanguage.text("选择 Wine…", "Choose Wine…"), action: model.chooseRuntime)
+                            Button(AppLanguage.text("选择 GPTK…", "Choose GPTK…"), action: model.chooseToolkit)
                             Button(AppLanguage.text("重新扫描", "Rescan"), action: model.refreshRuntimes)
                             Button(model.probing ? AppLanguage.text("检测中…", "Checking…") : AppLanguage.text("检测版本", "Check Version"), action: model.probeRuntime)
                                 .disabled(model.runtime == nil || model.probing)
                         }.controlSize(.small)
                         Text(model.engineVersion).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
+                        if model.runtime?.kind == .gamePortingToolkit {
+                            Text(AppLanguage.text("使用独立容器运行 64 位 EXE。对照测试可在同一张游戏卡片上分别记录 GPTK 和内置 Mach9。",
+                                                  "Standalone 64-bit EXEs run in a separate bottle. Record GPTK and bundled Mach9 on the same game card for comparison."))
+                                .font(.caption).foregroundStyle(Theme.muted)
+                        }
                     }
 
                     if model.runtime?.kind == .crossOver {
@@ -485,11 +511,11 @@ private struct EngineSettingsView: View {
                         Toggle(AppLanguage.text("按游戏自动选择图形后端", "Automatically Choose the Graphics Backend"), isOn: $model.automaticGraphics)
                             .disabled(!model.lowLatencyAvailable)
                         Text(model.lowLatencyAvailable
-                             ? AppLanguage.text("内置 Mach9 会按启动参数或图形依赖选择 DX9、DX11、DX12 或 Vulkan。无法确定时沿用引擎默认。下次从 WinLift 启动时生效，游戏卡片里的手动设置优先。",
+                             ? AppLanguage.text("内置 Mach9 会按已知游戏、启动参数或图形依赖选择 DX9、DX10、DX11、DX12 或 Vulkan。下次启动时生效，游戏的手动设置优先。",
                                                 "Bundled Mach9 picks DX9, DX10, DX11, DX12, or Vulkan from the game profile, launch arguments or graphics imports. Changes apply on the next launch. Per-game manual settings take priority.")
                              : AppLanguage.text("切换到内置 Mach9 后可以启用自动选择。外部引擎使用自己的图形设置。",
                                                 "Select bundled Mach9 to use auto-selection. External engines use their own graphics settings."))
-                            .font(.system(size: 11)).foregroundStyle(Theme.muted).lineSpacing(4)
+                            .font(.system(size: 12)).foregroundStyle(Theme.muted).lineSpacing(4)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {

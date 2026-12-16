@@ -1,8 +1,11 @@
 #include <vulkan/vk_layer.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_STREAMS = 8, MAX_SAMPLES = 320, MIN_CAP = 30, MAX_CAP = 240 };
+enum { MAX_STREAMS = 8, MAX_SAMPLES = 320, MIN_CAP = 30, MAX_CAP = 240, MAX_PENDING_REPORTS = 8 };
 static const uint64_t second = UINT64_C(1000000000);
 
 typedef struct Instance {
@@ -40,7 +43,15 @@ typedef struct Device {
     struct Device *link;
 } Device;
 
+typedef struct FrameReport {
+    char summary[128];
+    char raw[3072];
+} FrameReport;
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t reportQueueOnce = PTHREAD_ONCE_INIT;
+static dispatch_queue_t reportQueue;
+static atomic_uint pendingReports;
 static Instance *instances;
 static Device *devices;
 static uint64_t nextStreamID;
@@ -83,11 +94,12 @@ static Stream *streamFor(Device *device, VkSwapchainKHR swapchain, uint64_t now)
     return available;
 }
 
-static unsigned readCap(uint64_t streamID) {
-    const char *path = getenv("WINLIFT_FRAME_CONTROL");
-    if (!path) return 0;
-    FILE *file = fopen(path, "r");
-    if (!file) return 0;
+static unsigned readCap(const char *path, uint64_t streamID) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat status;
+    FILE *file = !fstat(fd, &status) && S_ISREG(status.st_mode) ? fdopen(fd, "r") : NULL;
+    if (!file) { close(fd); return 0; }
     long pid = 0;
     uint64_t id = 0, expires = 0;
     unsigned cap = 0;
@@ -113,6 +125,52 @@ static void appendTelemetry(const char *key, const char *line, size_t size) {
     if (!fstat(fd, &status) && S_ISREG(status.st_mode))
         (void)write(fd, line, size);
     close(fd);
+}
+
+static void createReportQueue(void) {
+    // Keep the layer loaded until queued callbacks have finished or the process exits.
+    Dl_info library;
+    if (!dladdr((const void *)createReportQueue, &library) ||
+        !dlopen(library.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE)) return;
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    reportQueue = dispatch_queue_create("com.winlift.vulkan-telemetry", attr);
+}
+
+static void writeReport(void *context) {
+    FrameReport *report = context;
+    if (report->raw[0]) appendTelemetry("WINLIFT_FRAME_RAW_PATH", report->raw, strlen(report->raw));
+    if (report->summary[0]) {
+        size_t length = strlen(report->summary);
+        if (getenv("WINLIFT_FRAME_LIVE_PATH")) {
+            appendTelemetry("WINLIFT_FRAME_LIVE_PATH", report->summary, length);
+        } else {
+            int fd = dup(STDERR_FILENO);
+            if (fd >= 0) {
+                if (fcntl(fd, F_SETNOSIGPIPE, 1) == 0) (void)write(fd, report->summary, length);
+                close(fd);
+            }
+        }
+    }
+    free(report);
+    atomic_fetch_sub_explicit(&pendingReports, 1, memory_order_relaxed);
+}
+
+static void publishReport(const FrameReport *report) {
+    if (!report->raw[0] && !report->summary[0]) return;
+    if (atomic_fetch_add_explicit(&pendingReports, 1, memory_order_relaxed) < MAX_PENDING_REPORTS) {
+        FrameReport *copy = malloc(sizeof *copy);
+        if (copy) {
+            *copy = *report;
+            pthread_once(&reportQueueOnce, createReportQueue);
+            if (reportQueue) {
+                dispatch_async_f(reportQueue, copy, writeReport);
+                return;
+            }
+            free(copy);
+        }
+    }
+    // A slow log reader must never hold up frame submission.
+    atomic_fetch_sub_explicit(&pendingReports, 1, memory_order_relaxed);
 }
 
 static void recordRaw(Stream *stream, uint64_t now, uint64_t interval, char *raw, size_t size) {
@@ -160,14 +218,19 @@ static void recordPresent(Stream *stream, uint64_t now, char *line, size_t size,
 
 static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR *info) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    const char *controlPath = getenv("WINLIFT_FRAME_CONTROL");
     pthread_mutex_lock(&lock);
     Device *device = deviceFor(queue);
     PFN_vkQueuePresentKHR next = device ? device->present : NULL;
     Stream *stream = info && info->swapchainCount == 1 ? streamFor(device, info->pSwapchains[0], now) : NULL;
-    if (stream && now - stream->lastRead >= second / 2) {
+    uint64_t streamID = stream ? stream->id : 0;
+    if (stream && controlPath && now - stream->lastRead >= second / 2) {
         stream->lastRead = now;
-        unsigned cap = readCap(stream->id);
-        if (cap != stream->cap) {
+        pthread_mutex_unlock(&lock);
+        unsigned cap = readCap(controlPath, streamID);
+        pthread_mutex_lock(&lock);
+        if (stream->id != streamID) stream = NULL;
+        if (stream && cap != stream->cap) {
             stream->cap = cap;
             stream->count = 0;
             stream->windowStart = 0;
@@ -178,6 +241,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresen
     pthread_mutex_unlock(&lock);
     if (!next) return VK_ERROR_INITIALIZATION_FAILED;
 
+    if (deadline) now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     if (deadline > now && deadline - now <= second / MIN_CAP) {
         struct timespec wait = { 0, (long)(deadline - now) };
         while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
@@ -185,20 +249,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresen
     now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     VkResult result = next(queue, info);
     if (stream && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
-        char line[128], raw[3072];
-        line[0] = raw[0] = '\0';
+        FrameReport report;
+        report.summary[0] = report.raw[0] = '\0';
         pthread_mutex_lock(&lock);
-        if (stream->swapchain == info->pSwapchains[0]) recordPresent(stream, now, line, sizeof line, raw, sizeof raw);
+        if (stream->id == streamID) recordPresent(stream, now, report.summary, sizeof report.summary, report.raw, sizeof report.raw);
         pthread_mutex_unlock(&lock);
-        if (raw[0]) appendTelemetry("WINLIFT_FRAME_RAW_PATH", raw, strlen(raw));
-        if (line[0]) {
-            appendTelemetry("WINLIFT_FRAME_LIVE_PATH", line, strlen(line));
-            int fd = dup(STDERR_FILENO);
-            if (fd >= 0) {
-                if (fcntl(fd, F_SETNOSIGPIPE, 1) == 0) (void)write(fd, line, strlen(line));
-                close(fd);
-            }
-        }
+        publishReport(&report);
     }
     return result;
 }

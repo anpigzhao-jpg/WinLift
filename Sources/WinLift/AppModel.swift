@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 import WinLiftCore
 
 enum LibrarySection: String, CaseIterable, Identifiable {
@@ -108,6 +109,7 @@ final class AppModel: ObservableObject {
     @Published var importing = false
     @Published var pendingLaunchIDs: Set<UUID> = []
     @Published var shownPerformanceID: UUID?
+    @Published private(set) var workspaceOpening = true
     @Published private(set) var benchmarkHistory: [UUID: [BenchmarkRun]] = [:]
     @Published private(set) var benchmarkID: UUID?
     @Published private var benchmarkStatus = BenchmarkStatus.idle
@@ -141,15 +143,9 @@ final class AppModel: ObservableObject {
         didSet {
             guard oldValue != libraryScanMode else { return }
             persistSettings()
-            libraryScanTask?.cancel()
-            pendingFolderScan = false
-            if libraryScanMode == .off {
-                scanningLibrary = false
-                libraryMaintenance = nil
-                steamInstallWatchers.values.forEach { $0.cancel() }
-            } else {
-                startLibraryDiscovery()
-            }
+            pauseLibraryScanning()
+            lastFolderScan = nil
+            refreshVisibleLibrary()
         }
     }
 
@@ -162,15 +158,16 @@ final class AppModel: ObservableObject {
     @Published var libraryFilter: LibraryFilter = .all
     private var scanFolders: [String] = []
     private var removedDiscoveries: Set<String> = []
-    private var libraryMaintenance: AnyCancellable?
-    private var lastFolderScan = Date.distantPast
+    private var libraryRefreshTimer: Timer?
+    private var lastFolderScan: TimeInterval?
     private var pendingFolderScan = false
+    private var workspaceRefreshNeeded = false
     private var libraryScanTask: Task<Void, Never>?
-    private var steamInstallWatchers: [UUID: Task<Void, Never>] = [:]
     private var workspaceReady = false
+    private var pendingOpenFiles: [URL] = []
     private var outputBuffer: OutputBuffer!
     private var processIDs: [UUID: Int32] = [:]
-    private var launchProfiles: [UUID: (PerformanceConfiguration, String)] = [:]
+    private var launchProfiles: [UUID: (PerformanceConfiguration, String, WineRuntime)] = [:]
     private var benchmarkTask: Task<Void, Never>?
     private var steamMonitors: [UUID: SteamAdaptiveMonitor] = [:]
     private var runningSteamRuntime: [UUID: WineRuntime] = [:]
@@ -185,17 +182,37 @@ final class AppModel: ObservableObject {
         let library = LibraryStore()
         store = library
         launcher = WineLauncher(root: library.root)
-        var settings = WorkspaceSettings()
-        var savedEntries: [AppEntry] = []
-        var workspaceError: Error?
-        do {
-            try library.prepareWorkspace()
-            settings = try library.loadSettings()
-            savedEntries = try library.load()
-        } catch { workspaceError = error }
-        let initialLanguage = settings.language ?? AppLanguage.current
-        language = initialLanguage
-        AppLanguage.select(initialLanguage)
+        language = AppLanguage.current
+        runtimeID = ""
+        customPath = ""
+        bottle = ""
+        autoLaunch = true
+        automaticGraphics = true
+        libraryScanMode = .quick
+        outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output, archive: false) }
+        Task { [weak self] in
+            let startup = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try library.prepareWorkspace()
+                    let settings = try library.loadSettings()
+                    let entries = try library.load()
+                    return (settings, entries, try? library.startDiagnosticRun())
+                }
+            }.value
+            switch startup {
+            case .success(let snapshot):
+                self?.finishOpening(settings: snapshot.0, entries: snapshot.1, diagnostics: snapshot.2)
+            case .failure(let error):
+                self?.workspaceOpening = false
+                self?.pendingOpenFiles.removeAll()
+                self?.errorMessage = AppLanguage.text("无法打开 WinLift 主文件夹：\(error.localizedDescription)",
+                                                       "Could not open the WinLift folder: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func finishOpening(settings: WorkspaceSettings, entries: [AppEntry], diagnostics: DiagnosticRun?) {
+        if let savedLanguage = settings.language, language != savedLanguage { language = savedLanguage }
         runtimeID = settings.runtimeID
         customPath = settings.customPath
         bottle = settings.bottle
@@ -204,24 +221,20 @@ final class AppModel: ObservableObject {
         libraryScanMode = settings.libraryScanMode ?? .quick
         scanFolders = settings.scanFolders ?? []
         removedDiscoveries = settings.removedDiscoveries ?? []
-        entries = savedEntries
-        workspaceReady = workspaceError == nil
-        if let workspaceError {
-            errorMessage = AppLanguage.text("无法准备 WinLift 主文件夹：\(workspaceError.localizedDescription)",
-                                            "Could not prepare the WinLift folder: \(workspaceError.localizedDescription)")
-        }
+        self.entries = entries
         refreshRuntimes()
-        persistSettings()
-        if workspaceReady {
-            applicationDiagnostics = try? library.startDiagnosticRun()
-            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-            timer.schedule(deadline: .now(), repeating: .seconds(3600), leeway: .seconds(60))
-            timer.setEventHandler { library.cleanExpiredDiagnostics() }
-            diagnosticMaintenance = timer
-            timer.resume()
-        }
-        outputBuffer = OutputBuffer { [weak self] output in self?.appendLog(output, archive: false) }
-        startLibraryDiscovery()
+        workspaceReady = true
+        workspaceOpening = false
+        applicationDiagnostics = diagnostics
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(3600), leeway: .seconds(60))
+        timer.setEventHandler { [store] in store.cleanExpiredDiagnostics() }
+        diagnosticMaintenance = timer
+        timer.resume()
+        let files = pendingOpenFiles
+        pendingOpenFiles.removeAll()
+        if !files.isEmpty { importFiles(files) }
+        refreshVisibleLibrary()
     }
 
     var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
@@ -231,6 +244,7 @@ final class AppModel: ObservableObject {
     var adaptiveAvailable: Bool { runtime.flatMap { RuntimeDiscovery.adaptiveLayer(for: $0) } != nil }
     var lowLatencyAvailable: Bool { runtime.map(RuntimeDiscovery.isBundledWine) == true }
     var activeEngineKey: String? { runtime.map(WorkspacePaths.engineKey) }
+    var bundledEngineKey: String? { runtimes.first(where: RuntimeDiscovery.isBundledWine).map(WorkspacePaths.engineKey) }
     var filteredEntries: [AppEntry] {
         entries.filter { entry in
             (section == .running ? states[entry.id]?.active == true : libraryFilter.includes(entry)) &&
@@ -260,7 +274,7 @@ final class AppModel: ObservableObject {
             : AppLanguage.text("选择安装器或独立的 EXE。带 DLL 和资源的游戏请使用「添加游戏文件夹」。",
                                "Choose an installer or standalone EXE. Use Add Game Folder for games with DLLs and assets.")
         panel.prompt = AppLanguage.text("添加", "Add")
-        panel.allowedFileTypes = ["exe"]
+        panel.allowedContentTypes = [.exe]
         panel.allowsMultipleSelection = !includingFolder
         if panel.runModal() == .OK { importFiles(panel.urls, includingFolder: includingFolder) }
     }
@@ -280,7 +294,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func chooseToolkit() {
+        let panel = NSOpenPanel()
+        panel.title = AppLanguage.text("选择 GPTK 运行环境", "Select a GPTK Runtime")
+        panel.message = AppLanguage.text("选择已配置 D3DMetal 的 Wine 目录、Game Porting Toolkit.app 或 wine64。",
+                                         "Choose a Wine folder, Game Porting Toolkit.app, or wine64 with D3DMetal installed.")
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK, let location = panel.url else { return }
+        guard let executable = RuntimeDiscovery.toolkitExecutable(in: location) else {
+            errorMessage = AppLanguage.text("该位置缺少 GPTK 的 Wine 或 D3DMetal。", "This location is missing GPTK's Wine or D3DMetal.")
+            return
+        }
+        customPath = executable.path
+        refreshRuntimes()
+        runtimeID = executable.standardizedFileURL.path
+    }
+
     func importFiles(_ urls: [URL], includingFolder: Bool = false) {
+        if workspaceOpening, !includingFolder {
+            pendingOpenFiles.append(contentsOf: urls)
+            return
+        }
         guard workspaceReady, !importing, !urls.isEmpty else { return }
         importing = true
         let library = store
@@ -350,21 +385,50 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func startLibraryDiscovery() {
-        guard workspaceReady, libraryScanMode != .off else { return }
-        refreshLibrary(includeFolders: true)
-        if libraryMaintenance == nil {
-            libraryMaintenance = Timer.publish(every: 20, on: .main, in: .default).autoconnect().sink { [weak self] _ in
-                self?.refreshVisibleLibrary()
+    private var hasForegroundLibrary: Bool {
+        NSApp.isActive && NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }
+    }
+
+    private var canScanAutomatically: Bool {
+        guard workspaceReady, libraryScanMode != .off, hasForegroundLibrary else { return false }
+        return !entries.contains { entry in
+            switch states[entry.id] {
+            case .preparing?, .initializing?: true
+            case .running?, .stopping?: !entry.isSteamClient
+            default: false
             }
         }
     }
 
+    func pauseLibraryScanning() {
+        libraryRefreshTimer?.invalidate()
+        libraryRefreshTimer = nil
+        pendingFolderScan = false
+        libraryScanTask?.cancel()
+        scanningLibrary = false
+    }
+
     func refreshVisibleLibrary() {
-        guard libraryScanMode != .off else { return }
-        let scanFiles = NSApp.isActive && runningCount == 0
-        let scanFolders = scanFiles && Date().timeIntervalSince(lastFolderScan) > 180
-        refreshLibrary(includeFolders: scanFolders, includeWorkspaceFiles: scanFiles)
+        guard canScanAutomatically, let interval = libraryScanMode.automaticRefreshInterval,
+              libraryScanTask == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let remaining = lastFolderScan.map { interval - (now - $0) } ?? 0
+        if remaining <= 0 {
+            refreshLibrary(includeFolders: true)
+        } else if workspaceRefreshNeeded {
+            refreshLibrary(includeFolders: false)
+        } else if libraryRefreshTimer == nil {
+            let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] fired in
+                MainActor.assumeIsolated {
+                    guard let self, self.libraryRefreshTimer === fired else { return }
+                    self.libraryRefreshTimer = nil
+                    self.refreshVisibleLibrary()
+                }
+            }
+            timer.tolerance = min(30, remaining * 0.1)
+            libraryRefreshTimer = timer
+            RunLoop.main.add(timer, forMode: .default)
+        }
     }
 
     func chooseScanFolder() {
@@ -382,21 +446,24 @@ final class AppModel: ObservableObject {
 
     func rescanLibrary() { refreshLibrary(includeFolders: true) }
 
-    private func refreshLibrary(includeFolders: Bool = false, includeWorkspaceFiles: Bool = true) {
+    private func refreshLibrary(includeFolders: Bool) {
         let mode = libraryScanMode
-        guard workspaceReady, mode != .off else { return }
+        guard workspaceReady, mode != .off, hasForegroundLibrary else { return }
         if libraryScanTask != nil {
             pendingFolderScan = pendingFolderScan || includeFolders
             return
         }
-        if includeFolders { lastFolderScan = Date() }
+        libraryRefreshTimer?.invalidate()
+        libraryRefreshTimer = nil
+        if includeFolders { lastFolderScan = ProcessInfo.processInfo.systemUptime }
+        let refreshWorkspace = workspaceRefreshNeeded
+        workspaceRefreshNeeded = false
         scanningLibrary = true
         let known = entries
         let extra = scanFolders
         let automatic = automaticGraphics
         libraryScanTask = Task.detached(priority: .background) { [weak self, store] in
-            let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: mode,
-                                                           includingFiles: includeWorkspaceFiles || includeFolders, known: known)
+            let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: includeFolders ? mode : .quick, known: known)
             let matches = LibraryDiscovery.preparedEntries(workspace, existing: known, automaticGraphics: automatic, store: store)
             let existing = await self?.applyLibraryScan(matches, mode: mode)
             if includeFolders, !Task.isCancelled, let existing {
@@ -405,23 +472,25 @@ final class AppModel: ObservableObject {
                 let external = LibraryDiscovery.preparedEntries(files, existing: existing, automaticGraphics: automatic, store: store)
                 _ = await self?.applyLibraryScan(external, mode: mode)
             }
-            await self?.finishLibraryScan()
+            await self?.finishLibraryScan(retryWorkspace: refreshWorkspace && existing == nil)
         }
     }
 
     private func applyLibraryScan(_ entries: [AppEntry], mode: LibraryScanMode) -> [AppEntry]? {
-        guard !Task.isCancelled, libraryScanMode == mode else { return nil }
+        guard !Task.isCancelled, libraryScanMode == mode, hasForegroundLibrary else { return nil }
         mergeDiscoveries(entries)
         return self.entries
     }
 
-    private func finishLibraryScan() {
+    private func finishLibraryScan(retryWorkspace: Bool) {
         libraryScanTask = nil
         scanningLibrary = false
+        workspaceRefreshNeeded = workspaceRefreshNeeded || retryWorkspace
         if pendingFolderScan {
             pendingFolderScan = false
             rescanLibrary()
         }
+        refreshVisibleLibrary()
     }
 
     @discardableResult
@@ -466,27 +535,6 @@ final class AppModel: ObservableObject {
         return added
     }
 
-    private func watchSteamInstallation(_ entry: AppEntry) {
-        guard libraryScanMode != .off, entry.isSteamInstaller, steamInstallWatchers[entry.id] == nil else { return }
-        steamInstallWatchers[entry.id] = Task.detached(priority: .utility) { [weak self, store] in
-            var client: AppEntry?
-            for _ in 0..<90 {
-                if Task.isCancelled { break }
-                let executable = URL(fileURLWithPath: entry.executablePath)
-                let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
-                client = SteamLibrary.installedClient(in: prefix, store: store)
-                if client != nil { break }
-                do { try await Task.sleep(for: .seconds(2)) } catch { break }
-            }
-            await self?.finishSteamWatch(entry.id, client: client)
-        }
-    }
-
-    private func finishSteamWatch(_ id: UUID, client: AppEntry?) {
-        steamInstallWatchers[id] = nil
-        if !Task.isCancelled, libraryScanMode != .off, let client { mergeDiscoveries([client]) }
-    }
-
     func launch(_ entry: AppEntry) {
         guard workspaceReady, states[entry.id]?.active != true else { return }
         guard let runtime, configurationReady else {
@@ -494,14 +542,11 @@ final class AppModel: ObservableObject {
             showSettings = true
             return
         }
-        if !entry.isSteamInstaller {
-            libraryScanTask?.cancel()
-            pendingFolderScan = false
-        }
         if entry.steamGame != nil && !RuntimeDiscovery.isBundledWine(runtime) {
             errorMessage = AppLanguage.text("请在运行设置选择内置 Wine，然后启动 Steam 游戏。", "Select bundled Wine in Run Settings to launch Steam games.")
             return
         }
+        pauseLibraryScanning()
         pendingLaunchIDs.remove(entry.id)
         performance.removeValue(forKey: entry.id)
         processIDs.removeValue(forKey: entry.id)
@@ -520,7 +565,16 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in self?.performance[entry.id] = snapshot }
                 }
             }
-            let profile = PerformanceConfiguration(entry: entry)
+            var benchmarkEntry = entry
+            if runtime.kind == .gamePortingToolkit {
+                var settings = GameSettings()
+                settings.queue = .engineDefault
+                settings.launchArguments = entry.gameSettings?.launchArguments ?? ""
+                benchmarkEntry.gameSettings = settings
+                benchmarkEntry.lowInputLatency = false
+                benchmarkEntry.adaptivePerformance = false
+            }
+            let profile = PerformanceConfiguration(entry: benchmarkEntry)
             let engine = WorkspacePaths.engineKey(for: runtime)
             try launcher.launch(entry: entry, runtime: runtime, crossOverBottle: runtime.kind == .crossOver ? bottle : nil,
                                 diagnostics: diagnostics,
@@ -531,7 +585,7 @@ final class AppModel: ObservableObject {
             }, onProcessStarted: { [weak self] pid in
                 Task { @MainActor in
                     self?.processIDs[entry.id] = pid
-                    self?.launchProfiles[entry.id] = (profile, engine)
+                    self?.launchProfiles[entry.id] = (profile, engine, runtime)
                 }
             }) { [weak self, buffer] event in
                 if case .output(let output) = event {
@@ -546,6 +600,7 @@ final class AppModel: ObservableObject {
             states[entry.id] = .launchFailed
             errorMessage = error.localizedDescription
             appendLog("\(entry.name) · \(error.localizedDescription)")
+            refreshVisibleLibrary()
         }
     }
 
@@ -567,26 +622,28 @@ final class AppModel: ObservableObject {
                 save()
             }
             appendLog(AppLanguage.text("\(entry.name) · 已启动进程", "\(entry.name) · Process started"))
-            watchSteamInstallation(entry)
+            if entry.isSteamClient { refreshVisibleLibrary() }
         case .output(let output): appendLog("\(entry.name) · \(output)")
         case .finished(let code):
             runningSteamRuntime.removeValue(forKey: entry.id)
             let success: AppRunState = entry.steamGame == nil ? .finished : .handedToSteam
             states[entry.id] = code == 0 ? success : .exited(code)
             if code != 0 { steamMonitors[entry.id]?.stop() }
-            if entry.steamGame == nil { refreshLibrary() }
-            if entry.isSteamInstaller && code == 0 { watchSteamInstallation(entry) }
+            if entry.steamGame == nil && code == 0 { workspaceRefreshNeeded = true }
             appendLog(AppLanguage.text("\(entry.name) · 进程结束（\(code)）", "\(entry.name) · Process exited (\(code))"))
+            refreshVisibleLibrary()
         case .stopped:
             runningSteamRuntime.removeValue(forKey: entry.id)
             states[entry.id] = .stopped
             appendLog(AppLanguage.text("\(entry.name) · 已停止启动进程；请确认程序窗口已退出", "\(entry.name) · Launch process stopped. Check whether the app window is still open."))
+            refreshVisibleLibrary()
         case .failed(let message):
             runningSteamRuntime.removeValue(forKey: entry.id)
             steamMonitors[entry.id]?.stop()
             states[entry.id] = .launchFailed
             appendLog("\(entry.name) · \(message)")
             errorMessage = message
+            refreshVisibleLibrary()
         }
     }
 
@@ -647,7 +704,7 @@ final class AppModel: ObservableObject {
 
     func benchmark(_ entry: AppEntry, scene: String, condition: CacheCondition, seconds: Int, input: Double?) {
         guard benchmarkTask == nil else { return }
-        guard let (configuration, engine) = launchProfiles[entry.id] else {
+        guard let (configuration, engine, runtime) = launchProfiles[entry.id] else {
             errorMessage = AppLanguage.text("请先用 WinLift 启动这个游戏，再开始记录基准。", "Launch this game through WinLift before recording a benchmark.")
             return
         }
@@ -661,7 +718,7 @@ final class AppModel: ObservableObject {
             defer { benchmarkTask = nil; benchmarkID = nil }
             do {
                 let target = try await Task.detached(priority: .utility) {
-                    try MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: pid)
+                    try MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: pid, runtime: runtime)
                 }.value
                 try await Task.sleep(for: .seconds(3))
                 if runFolder == nil || !FileManager.default.fileExists(atPath: raw.path) {
@@ -681,7 +738,9 @@ final class AppModel: ObservableObject {
                     return metrics
                 }.value
                 try Task.checkCancellation()
-                let run = BenchmarkRun(scene: scene, condition: condition, engine: engine, configuration: configuration,
+                let engineName = runtime.kind == .gamePortingToolkit ? "GPTK / D3DMetal" : runtime.name
+                let run = BenchmarkRun(scene: scene, condition: condition, engine: engine, engineName: engineName, engineKind: runtime.kind,
+                                       configuration: configuration,
                                        duration: seconds, inputMilliseconds: input, metrics: metrics)
                 benchmarkHistory[entry.id] = try store.appendBenchmark(run, for: entry.id)
                 if let runFolder {
@@ -719,7 +778,6 @@ final class AppModel: ObservableObject {
         processIDs.removeValue(forKey: entry.id)
         launchProfiles.removeValue(forKey: entry.id)
         runFolders.removeValue(forKey: entry.id)
-        steamInstallWatchers[entry.id]?.cancel()
         saveSettings(for: entry)
     }
 

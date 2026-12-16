@@ -30,13 +30,14 @@ public enum MouseInput: String, Codable, CaseIterable, Sendable {
 }
 
 public enum FrameQueue: String, Codable, CaseIterable, Sendable {
-    case automatic, engineDefault, two
+    case automatic, engineDefault, two, one
 
     public var title: String {
         switch self {
         case .automatic: AppLanguage.text("跟随低延迟模式", "Follow Low-Latency Mode")
         case .engineDefault: AppLanguage.text("引擎默认", "Engine Default")
         case .two: AppLanguage.text("最多 2 帧", "Up to 2 Frames")
+        case .one: AppLanguage.text("最多 1 帧", "Up to 1 Frame")
         }
     }
 }
@@ -98,8 +99,14 @@ public struct PerformanceConfiguration: Codable, Equatable, Sendable {
 
     public var usesTwoFrames: Bool { settings.queue == .two || (lowLatency && settings.queue == .automatic) }
 
-    func usesTwoFrames(with graphics: GraphicsPlan) -> Bool {
-        usesTwoFrames && (settings.queue == .two || graphics.backend == .direct3D12 || graphics.backend == .engineDefault)
+    func queueLimit(for graphics: GraphicsPlan) -> Int? {
+        let canUseDX12 = graphics.backend == .direct3D12 || graphics.backend == .engineDefault
+        switch settings.queue {
+        case .one: return canUseDX12 ? 1 : nil
+        case .two: return 2
+        case .automatic: return lowLatency && canUseDX12 ? 2 : nil
+        case .engineDefault: return nil
+        }
     }
 }
 
@@ -131,12 +138,13 @@ enum GameRules {
             lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store, graphics: graphics, runFolder: folder)
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(lines.joined(separator: "\n").utf8).write(to: url, options: .atomic)
+        let data = Data(lines.joined(separator: "\n").utf8)
+        if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
         return url
     }
 
     static func ruleLines(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore,
-                          graphics: GraphicsPlan, runFolder: URL? = nil) -> [String] {
+                          graphics: GraphicsPlan, runFolder: URL? = nil, cache: [String: String]? = nil) -> [String] {
         let name = URL(fileURLWithPath: entry.executablePath).lastPathComponent
         guard !name.isEmpty, name != "*", !name.lowercased().hasPrefix("steam:") else { return [] }
         let matcher = entry.steamGame.map { "steam:\($0.appID)" } ?? name
@@ -151,7 +159,7 @@ enum GameRules {
         }
         if settings.metalHUD { switches.append("metal_hud=true") }
 
-        var options = cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
+        var options = cache ?? cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
         if graphics.mayPresentWithVulkan, (name.lowercased() != "steam.exe" || entry.steamGame != nil),
            (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
             options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
@@ -182,13 +190,13 @@ enum GameRules {
             options["DXMT_METALFX_SPATIAL_SWAPCHAIN"] = "1"
             options["DXMT_CONFIG"] = "d3d11.metalSpatialUpscaleFactor=1.25;"
         }
-        let twoFrames = config.usesTwoFrames(with: graphics)
-        if twoFrames && (name.lowercased() != "steam.exe" || entry.steamGame != nil) {
-            options["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = "2"
+        let queueLimit = config.queueLimit(for: graphics)
+        if let queueLimit, name.lowercased() != "steam.exe" || entry.steamGame != nil {
+            options["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = String(queueLimit)
         }
         var lines = switches.isEmpty ? [] : [[selector] + switches].map { $0.joined(separator: ";") }
         lines += options.sorted { $0.key < $1.key }.map { "\(selector);env=\($0.key)=\(escaped($0.value))" }
-        if entry.steamGame != nil && !twoFrames {
+        if entry.steamGame != nil && queueLimit == nil {
             lines.append("\(selector);env=VKD3D_SWAPCHAIN_LATENCY_FRAMES")
         }
         return lines

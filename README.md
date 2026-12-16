@@ -8,7 +8,7 @@
 
 ### Features
 
-- **Choose where WinLift looks for Windows apps and games.** Quick Scan checks Downloads, common game and installation folders, and folders you add. Full Disk Scan checks readable locations on local and mounted external disks. Off stops automatic discovery. You can change modes from the scan menu or Run Settings.
+- **Choose where WinLift looks for Windows apps and games.** Quick Scan checks Downloads, common game and installation folders, and folders you add every 10 minutes. Full Disk Scan checks readable locations on local and mounted external disks every 30 minutes. Automatic scans pause when WinLift moves to the background or starts a game. Use the scan menu or Run Settings to set a mode or scan on demand.
 - **Configure each game.** Choose a Direct3D backend, mouse input path, DX12 frame queue, and Metal HUD settings. DXMT spatial upscaling and experimental FEX JIT caching are available for compatible games.
 - **Record and compare performance.** On macOS with `metalperftrace`, record presented FPS, GPU time, CPU path time, and the interval from GPU completion to presentation. Vulkan frame recording adds P95 and P99 submission intervals. Each benchmark can also store input-to-display latency measured from video.
 - **Tune Vulkan frame pacing.** WinLift can test a frame cap for Vulkan and DX12 games that present through Vulkan, then revert a cap if performance regresses. Low-input-latency mode disables WinLift's wait before presentation.
@@ -61,7 +61,7 @@ A clean checkout builds the launcher. To bundle Mach9 and the Vulkan pacing laye
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/Vulkan-Headers-1.4.321/include` automatically. Output defaults to `dist`, with an override available through `--output-dir`. Pass `--dmg` to generate the drag-to-install image alongside the app and ZIP. `Build.command` also generates a DMG. Use `--skip-tests` for a local build if XCTest is unavailable.
+The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/Vulkan-Headers-1.4.321/include` automatically. For a macOS 27 build, use `--wine-runtime` with the extracted Mach9 0.8.0 runtime. WinLift checks the bundled loader's minimum macOS version before offering it in Run Settings. Output defaults to `dist`, with an override available through `--output-dir`. Pass `--dmg` to generate the drag-to-install image alongside the app and ZIP. `Build.command` also generates a DMG. Use `--skip-tests` for a local build if XCTest is unavailable. [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
 
 ### First run
 
@@ -76,6 +76,14 @@ Choose **Language** in the menu bar or **Interface Language** in Run Settings to
 With Vulkan Adaptive Pacing enabled, choose a Minimum FPS Target and Pacing Intensity in the game's Performance settings. WinLift keeps its caps at or above the target, releases its cap during sustained dips, and resumes testing after recovery. Low intensity samples and tests less often. The target guides WinLift's frame pacing. The frame rate the game can reach still depends on the hardware and in-game settings.
 
 With bundled Mach9, **Run Settings → Apple Silicon Graphics** can auto-select a backend for each game. WinLift checks the launch arguments entered in WinLift and then the Windows executable's graphics imports. Games with unclear or conflicting information use the engine defaults. A game's manual setting in **Performance** takes priority. Diagnostics records the selected profile and the information used on launch.
+
+For lower queue latency with bundled DX12, select **Up to 1 Frame** under **DX12 Queue**. **Up to 2 Frames** gives the GPU more room when a scene is busy. Vulkan telemetry runs on a background queue, including when recording raw frame timings.
+
+### Compare Apple Game Porting Toolkit with Mach9
+
+In **Run Settings → Choose GPTK**, select a separately installed `Game Porting Toolkit.app`, Wine folder, or `wine64` with D3DMetal configured. WinLift also detects a toolkit placed in the workspace's `Engines` folder or installed in Applications. Follow Apple's instructions for the runtime and any Rosetta requirement. [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/)
+
+For a standalone 64-bit Windows program, launch the same card once per engine. The GPTK runtime uses a separate bottle in `GameData/GPTK`. With Mach9, use **Use Baseline Without Adaptive Pacing** and keep the other engine options at their defaults. Keep the scene label, duration, cache condition, resolution and graphics settings the same across engines, and record at least three runs per engine. **Performance** shows the median for each engine and GPTK's FPS as a percentage of Mach9 when the records match.
 
 ### Files and caches
 
@@ -92,7 +100,9 @@ Use **Diagnostics → Open Logs Folder** to browse the archives. The live view s
 
 Open **WinLift Folder** from the sidebar. Use **File → Add Game Folder** to bring in a portable game together with its DLLs and assets. Close Windows apps before moving the entire WinLift folder or clearing caches. Steam games use their shared Steam bottle. Existing custom Windows folder mappings retain their original targets.
 
-WinLift uses ASCII names for its own folders and newly imported standalone EXEs. The library retains the original display name. Portable games retain the names of the files inside their folder. When upgrading a workspace with localized folder names, quit Steam and any other Windows programs before opening the new version so WinLift can migrate the folder names and keep the Windows Downloads and Temp links working.
+WinLift uses English folder names and ASCII file names for new managed files. An imported EXE can still display its original name in the library. Files inside portable game folders keep their original names. When upgrading a workspace with localized folder names, quit Steam and any other Windows programs before opening the new version so WinLift can migrate the folder names and keep the Windows Downloads and Temp links working.
+
+The main window opens while WinLift reads the library in the background. On the first Windows launch in a new bottle, bundled Wine initializes the environment and registers its font substitutions. Later launches reuse the prepared bottle and its rendering cache. Games can still compile new shaders as you reach new scenes.
 
 ### Validation and license
 
@@ -108,7 +118,7 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 ### 能做什么
 
-- **选择自动搜索范围。** 默认快速扫描「下载」、常用游戏和安装位置，以及你添加的文件夹。全盘扫描会检查本机和已挂载外接磁盘上的可读位置。「关闭」会停止自动搜索。可在应用库的扫描菜单或「运行设置」切换。
+- **选择自动搜索范围。** 快速扫描每 10 分钟检查「下载」、常用游戏和安装位置，以及你添加的文件夹。全盘扫描每 30 分钟检查本机和外接磁盘上的可读位置。WinLift 退到后台或开始启动游戏时会暂停自动扫描。可在扫描菜单或「运行设置」切换模式，扫描菜单也可立即手动扫描。
 - **为每款游戏配置运行方式。** 可选 Direct3D 后端、鼠标输入路径、DX12 帧队列和 Metal HUD。具备相应后端时，还可尝试 DXMT 空间升频与 FEX JIT 缓存。
 - **记录和对比性能。** 在支持 `metalperftrace` 的 macOS 上，记录实际呈现的 FPS、GPU 时间、CPU 路径时间和 GPU 完成后的呈现时间。Vulkan 逐帧记录可额外计算提交间隔的 P95/P99。可随基准记录录像实测的鼠标到画面延迟。
 - **自动试调 Vulkan 帧间隔。** 对兼容的 Vulkan 和经 Vulkan 呈现的 DX12 游戏，WinLift 会在开启自动调度时试用帧率上限，并在效果退步时撤回。低输入延迟模式会关闭 WinLift 在呈现前加入的限帧等待。
@@ -161,7 +171,7 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。命令行产物默认放在 `dist`，可用 `--output-dir` 指定位置。加上 `--dmg`，会同时生成拖拽安装包。双击 `Build.command` 也会生成 DMG。仅安装命令行工具、缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。
+脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。构建 macOS 27 版本时，可以用 `--wine-runtime` 指向已解压的 Mach9 0.8.0。WinLift 会先检查系统是否满足内置引擎最低版本，再把它列在运行设置中。产物默认放在 `dist`，可用 `--output-dir` 指定位置。加上 `--dmg` 或双击 `Build.command` 可生成拖拽安装包。缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。 [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
 
 ### 第一次使用
 
@@ -176,6 +186,14 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 开启「Vulkan 自动调度」后，可以在各游戏的「性能」里设置最低目标帧率和调度强度。WinLift 的限帧上限会至少达到设定值，持续低于目标时会撤掉限帧，恢复后再继续试调。低强度减少采样和试调频率。游戏实际能达到的帧率仍取决于硬件和游戏内设置。
 
 使用内置 Mach9 时，可在「运行设置 → Apple 芯片图形方案」启用按游戏自动选择。WinLift 先检查在软件里填写的启动参数，再看 Windows 程序的图形依赖。信息不明确或有冲突时沿用引擎默认。「性能」里为单款游戏选择的后端优先。每次启动都会在「诊断」记录使用的方案和依据。
+
+使用内置引擎运行 DX12 游戏时，可在「DX12 队列」选择「最多 1 帧」来减少排队。重负载场景可切回「最多 2 帧」。Vulkan 的调度日志和逐帧记录由后台队列写入。
+
+### 对比 Apple Game Porting Toolkit 和 Mach9
+
+在「运行设置 → 选择 GPTK」选取已配置 D3DMetal 的 `Game Porting Toolkit.app`、Wine 目录或 `wine64`。WinLift 也会识别工作区 `Engines` 文件夹和「应用程序」里的 GPTK。请按照苹果的说明准备运行环境，必要时安装 Rosetta。 [苹果 Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/)
+
+对独立的 64 位 Windows 程序，在同一张游戏卡片上分别用两个引擎启动。GPTK 会使用 `GameData/GPTK` 里的独立容器。用 Mach9 测试时先选择「设为无调度基线」，其他引擎选项使用默认值。两边使用相同的场景标签、时长、缓存条件、分辨率和画质，每个引擎至少录三轮。记录匹配时，「性能」会显示两个引擎的帧率中位数，以及 GPTK 相对 Mach9 的帧率百分比。
 
 #### 文件和缓存
 
@@ -192,7 +210,9 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 
 从侧栏可打开「WinLift 主文件夹」。带 DLL 和资源的免安装游戏用「文件 → 添加游戏文件夹」导入。关闭 Windows 程序后，可以移动整个 WinLift 文件夹或清理缓存。Steam 游戏使用同一个 Steam 容器。已有的自定义 Windows 文件夹映射保留原指向。
 
-WinLift 的工作目录使用英文磁盘名。新导入的独立 EXE 会以 ASCII 文件名收进 Downloads，卡片保留原名称。便携游戏文件夹里的文件保留原名。升级带中文工作目录的旧版时，先退出 Steam 和 Windows 程序，再打开新版迁移目录及 Windows 的 Downloads 和 Temp 链接。
+WinLift 工作目录使用英文命名，新生成的受管理文件使用 ASCII 文件名。导入的 EXE 可以在卡片上保留原名，便携游戏文件夹里的文件也保留原名。升级带中文工作目录的旧版时，先退出 Steam 和 Windows 程序，再打开新版迁移目录及 Windows 的 Downloads 和 Temp 链接。
+
+主窗口打开后，WinLift 会在后台读取应用库。新容器首次运行 Windows 程序时，内置 Wine 会初始化环境并注册字体替换。之后启动会复用容器和渲染缓存。游戏进入新场景时仍可能需要编译新的着色器。
 
 ### 验证与许可证
 

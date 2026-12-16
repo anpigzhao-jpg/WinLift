@@ -15,6 +15,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidBecomeActive(_ notification: Notification) { model?.refreshVisibleLibrary() }
+    func applicationDidResignActive(_ notification: Notification) { model?.pauseLibraryScanning() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.requestTermination() == false ? .terminateCancel : .terminateNow
@@ -55,19 +56,20 @@ struct WinLiftApp: App {
             CommandMenu(AppLanguage.text("语言", "Language")) {
                 Picker(AppLanguage.text("界面语言", "Interface Language"), selection: $model.language) {
                     ForEach(AppLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.pickerStyle(.inline)
+                }.pickerStyle(.inline).disabled(model.workspaceOpening)
             }
             CommandGroup(replacing: .newItem) {
                 Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
                 Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
+                    .disabled(model.workspaceOpening)
                 Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
-                    .disabled(model.libraryScanMode == .off)
+                    .disabled(model.libraryScanMode == .off || model.workspaceOpening)
             }
             CommandGroup(replacing: .appSettings) {
                 Button(AppLanguage.text("运行设置…", "Run Settings…")) {
                     delegate.showMainWindow()
                     model.showSettings = true
-                }.keyboardShortcut(",")
+                }.keyboardShortcut(",").disabled(model.workspaceOpening)
             }
             CommandGroup(after: .windowArrangement) {
                 Button(AppLanguage.text("显示主窗口", "Show Main Window")) { delegate.showMainWindow() }
@@ -91,10 +93,22 @@ private struct LauncherWindow: View {
     var body: some View {
         MainView(model: model)
             .environment(\.locale, model.language.locale)
-            .background(WindowObserver(delegate: delegate, title: AppLanguage.text("轻启 WinLift", "WinLift")))
+            .background(WindowObserver(delegate: delegate, title: "WinLift"))
             .onAppear {
                 delegate.model = model
                 delegate.openMainWindow = { [openWindow] in openWindow(id: WinLiftApp.mainWindowID) }
+                model.refreshVisibleLibrary()
+            }
+            .onDisappear { model.pauseLibraryScanning() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+                if let window = notification.object as? NSWindow, window === delegate.mainWindow {
+                    model.refreshVisibleLibrary()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { notification in
+                if let window = notification.object as? NSWindow, window === delegate.mainWindow {
+                    model.pauseLibraryScanning()
+                }
             }
             .onOpenURL { model.importFiles([$0]) }
             .frame(minWidth: 860, minHeight: 620)

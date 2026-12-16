@@ -82,4 +82,26 @@ final class GamePerformanceTests: XCTestCase {
         XCTAssertFalse(PerformanceConfiguration(entry: entry).usesTwoFrames)
         XCTAssertEqual(GameRules.escaped("a;%,\n"), "a%3B%25%2C%0A")
     }
+
+    func testOneFrameQueueIsAppliedToDX12WithoutAffectingOtherBackends() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryStore(root: root)
+        let runtime = WineRuntime(name: "Test Wine", executableURL: root.appendingPathComponent("wine"), kind: .wine)
+        let prefix = store.bottleURL(for: UUID())
+        var entry = AppEntry(name: "Game", executablePath: "/tmp/Game.exe", architecture: .x64)
+        var settings = GameSettings()
+        settings.queue = .one
+        entry.gameSettings = settings
+        let dx12 = GraphicsPlan(backend: .direct3D12, source: .manual)
+        let dx11 = GraphicsPlan(backend: .direct3D11, source: .manual)
+        let config = PerformanceConfiguration(entry: entry)
+        XCTAssertEqual(config.queueLimit(for: dx12), 1)
+        XCTAssertNil(config.queueLimit(for: dx11))
+        XCTAssertTrue(GameRules.ruleLines(entry: entry, runtime: runtime, prefix: prefix, store: store, graphics: dx12, cache: [:])
+            .contains("exe=Game.exe;env=VKD3D_SWAPCHAIN_LATENCY_FRAMES=1"))
+        entry.steamGame = SteamGame(appID: 42, installationPath: root.path)
+        XCTAssertTrue(GameRules.ruleLines(entry: entry, runtime: runtime, prefix: prefix, store: store, graphics: dx11, cache: [:])
+            .contains("exe=steam:42;env=VKD3D_SWAPCHAIN_LATENCY_FRAMES"))
+    }
 }

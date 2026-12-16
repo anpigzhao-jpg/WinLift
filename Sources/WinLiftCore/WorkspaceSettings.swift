@@ -2,6 +2,14 @@ import Foundation
 
 public enum LibraryScanMode: String, Codable, CaseIterable, Sendable {
     case quick, full, off
+
+    public var automaticRefreshInterval: TimeInterval? {
+        switch self {
+        case .quick: 10 * 60
+        case .full: 30 * 60
+        case .off: nil
+        }
+    }
 }
 
 public struct WorkspaceSettings: Codable, Sendable {

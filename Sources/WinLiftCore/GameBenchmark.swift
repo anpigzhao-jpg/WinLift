@@ -37,18 +37,23 @@ public struct BenchmarkRun: Identifiable, Codable, Equatable, Sendable {
     public let scene: String
     public let condition: CacheCondition
     public let engine: String
+    public let engineName: String?
+    public let engineKind: RuntimeKind?
     public let configuration: PerformanceConfiguration
     public let duration: Int
     public let inputMilliseconds: Double?
     public let metrics: BenchmarkMetrics
 
-    public init(scene: String, condition: CacheCondition, engine: String, configuration: PerformanceConfiguration,
+    public init(scene: String, condition: CacheCondition, engine: String, engineName: String? = nil, engineKind: RuntimeKind? = nil,
+                configuration: PerformanceConfiguration,
                 duration: Int, inputMilliseconds: Double?, metrics: BenchmarkMetrics) {
         id = UUID()
         date = Date()
         self.scene = scene
         self.condition = condition
         self.engine = engine
+        self.engineName = engineName
+        self.engineKind = engineKind
         self.configuration = configuration
         self.duration = duration
         self.inputMilliseconds = inputMilliseconds
@@ -66,7 +71,7 @@ public struct BenchmarkChoice: Sendable {
     public static func ranked(_ runs: [BenchmarkRun]) -> [Self] {
         var groups: [[BenchmarkRun]] = []
         for run in runs {
-            if let index = groups.firstIndex(where: { $0[0].configuration == run.configuration }) {
+            if let index = groups.firstIndex(where: { $0[0].engine == run.engine && $0[0].configuration == run.configuration }) {
                 groups[index].append(run)
             } else {
                 groups.append([run])
@@ -213,17 +218,21 @@ public enum MetalBenchmark {
 
     public static var available: Bool { FileManager.default.isExecutableFile(atPath: tool.path) }
 
-    public static func gamePID(entry: AppEntry, store: LibraryStore, launchedPID: Int32?) throws -> Int32 {
+    public static func gamePID(entry: AppEntry, store: LibraryStore, launchedPID: Int32?, runtime: WineRuntime? = nil) throws -> Int32 {
         let executable = URL(fileURLWithPath: entry.executablePath).resolvingSymlinksInPath()
-        let prefix = store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
+        let prefix = runtime?.kind == .gamePortingToolkit ? store.toolkitBottle(for: entry)
+            : store.initializedBottle(containing: executable) ?? store.bottleURL(for: entry.id, name: entry.name)
         let install = entry.steamGame.map { URL(fileURLWithPath: $0.installationPath).resolvingSymlinksInPath().pathComponents }
         let output = try run(URL(fileURLWithPath: "/bin/ps"), ["-axww", "-o", "pid=,comm="])
         let lines = String(decoding: output, as: UTF8.self).split(separator: "\n")
         var gamePIDs: [Int32] = []
+        var toolkitPID: Int32?
         for line in lines {
             let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard fields.count == 2, let pid = Int32(fields[0]), pid > 1,
-                  let path = WinePaths.hostURL(String(fields[1]), prefix: prefix)?.resolvingSymlinksInPath() else { continue }
+            guard fields.count == 2, let pid = Int32(fields[0]), pid > 1 else { continue }
+            // The GPTK preloader may retain its native command name after exec.
+            if runtime?.kind == .gamePortingToolkit, pid == launchedPID { toolkitPID = pid }
+            guard let path = WinePaths.hostURL(String(fields[1]), prefix: prefix)?.resolvingSymlinksInPath() else { continue }
             if let install {
                 let name = path.lastPathComponent.lowercased()
                 if path.pathComponents.starts(with: install), name.hasSuffix(".exe"),
@@ -232,7 +241,7 @@ public enum MetalBenchmark {
                 return pid
             }
         }
-        if let pid = gamePIDs.first { return pid }
+        if let pid = gamePIDs.first ?? toolkitPID { return pid }
         throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到正在运行的游戏进程。请先进入游戏画面。", "The game process was not found. Enter the game before recording."))
     }
 

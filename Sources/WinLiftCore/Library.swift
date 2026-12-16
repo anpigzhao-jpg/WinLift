@@ -175,12 +175,21 @@ public struct LibraryStore: Sendable {
     }
 
     public func bottleURL(for id: UUID, name: String? = nil) -> URL {
+        bottleURL(for: id, name: name ?? "", in: bottlesDirectory)
+    }
+
+    func toolkitBottle(for entry: AppEntry) -> URL {
+        let directory = bottlesDirectory.appendingPathComponent("GPTK", isDirectory: true)
+        return bottleURL(for: entry.id, name: "GPTK-\(entry.name)", in: directory)
+    }
+
+    private func bottleURL(for id: UUID, name: String, in directory: URL) -> URL {
         let files = FileManager.default
-        let directories = (try? files.contentsOfDirectory(at: bottlesDirectory, includingPropertiesForKeys: nil)) ?? []
+        let directories = (try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         if let existing = directories.first(where: { WorkspacePaths.identifier(in: $0.lastPathComponent) == id }) {
             return existing
         }
-        return bottlesDirectory.appendingPathComponent(WorkspacePaths.namedFolder(name ?? "", id: id), isDirectory: true)
+        return directory.appendingPathComponent(WorkspacePaths.namedFolder(name, id: id), isDirectory: true)
     }
 
     public func initializedBottle(containing executable: URL) -> URL? {
