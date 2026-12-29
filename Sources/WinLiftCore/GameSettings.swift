@@ -129,13 +129,21 @@ enum GameRules {
             entries.removeAll { $0.id == entry.id }
             entries.append(entry)
         }
+        let engineKey = WorkspacePaths.engineKey(for: runtime)
+        let driveMappings = WinePaths.DriveMappings(prefix: prefix)
+        var matchingClients: [String: Bool] = [:]
         var lines: [String] = []
         for game in entries where game.steamGame != nil {
-            let client = URL(fileURLWithPath: game.executablePath)
-            guard store.initializedBottle(containing: client)?.path == prefix.path else { continue }
+            let client = game.executablePath
+            let matches = matchingClients[client] ?? (store.initializedBottle(containing: URL(fileURLWithPath: client))?.path == prefix.path)
+            matchingClients[client] = matches
+            guard matches else { continue }
             let graphics = GraphicsPlan.resolve(game, enabled: automatic)
             let folder = runFolders[game.id].flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-            lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store, graphics: graphics, runFolder: folder)
+            let cache = cacheSettings(entry: game, runtime: runtime, prefix: prefix, store: store,
+                                      fex: game.gameSettings?.fexDiskCache == true, engineKey: engineKey, driveMappings: driveMappings)
+            lines += ruleLines(entry: game, runtime: runtime, prefix: prefix, store: store,
+                               graphics: graphics, runFolder: folder, cache: cache, driveMappings: driveMappings)
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = Data(lines.joined(separator: "\n").utf8)
@@ -144,7 +152,8 @@ enum GameRules {
     }
 
     static func ruleLines(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore,
-                          graphics: GraphicsPlan, runFolder: URL? = nil, cache: [String: String]? = nil) -> [String] {
+                          graphics: GraphicsPlan, runFolder: URL? = nil, cache: [String: String]? = nil,
+                          driveMappings: WinePaths.DriveMappings? = nil) -> [String] {
         let name = URL(fileURLWithPath: entry.executablePath).lastPathComponent
         guard !name.isEmpty, name != "*", !name.lowercased().hasPrefix("steam:") else { return [] }
         let matcher = entry.steamGame.map { "steam:\($0.appID)" } ?? name
@@ -159,7 +168,8 @@ enum GameRules {
         }
         if settings.metalHUD { switches.append("metal_hud=true") }
 
-        var options = cache ?? cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store, fex: settings.fexDiskCache)
+        var options = cache ?? cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store,
+                                             fex: settings.fexDiskCache, driveMappings: driveMappings)
         if graphics.mayPresentWithVulkan, (name.lowercased() != "steam.exe" || entry.steamGame != nil),
            (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
             options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
@@ -183,7 +193,8 @@ enum GameRules {
             if let diagnostics = runFolder?.appendingPathComponent("Backend", isDirectory: true),
                (try? FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: true)) != nil {
                 options["DXMT_LOG_PATH"] = diagnostics.path
-                options["VKD3D_LOG_FILE"] = WinePaths.windowsPath(diagnostics.appendingPathComponent("vkd3d.log"), prefix: prefix)
+                options["VKD3D_LOG_FILE"] = (driveMappings ?? WinePaths.DriveMappings(prefix: prefix))
+                    .windowsPath(diagnostics.appendingPathComponent("vkd3d.log"))
             }
         }
         if settings.metalFX {
@@ -202,11 +213,17 @@ enum GameRules {
         return lines
     }
 
-    static func cacheSettings(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore, fex: Bool) -> [String: String] {
-        let root = WorkspacePaths.renderingCache(for: entry, runtime: runtime, root: store.root)
+    static func cacheSettings(entry: AppEntry, runtime: WineRuntime, prefix: URL, store: LibraryStore, fex: Bool,
+                              engineKey: String? = nil, driveMappings: WinePaths.DriveMappings? = nil) -> [String: String] {
+        let root = WorkspacePaths.renderingCache(for: entry, engineKey: engineKey ?? WorkspacePaths.engineKey(for: runtime), root: store.root)
         let files = FileManager.default
+        let drives = driveMappings ?? WinePaths.DriveMappings(prefix: prefix)
         func folder(_ name: String) -> URL? {
             let path = root.appendingPathComponent(name, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            if files.fileExists(atPath: path.path, isDirectory: &isDirectory) {
+                return isDirectory.boolValue ? path : nil
+            }
             do {
                 try files.createDirectory(at: path, withIntermediateDirectories: true)
                 return path
@@ -216,9 +233,9 @@ enum GameRules {
             "MESA_SHADER_CACHE_DIR": folder("Mesa")?.path,
             "MESA_SHADER_CACHE_MAX_SIZE": "512M",
             "DXMT_SHADER_CACHE_PATH": folder("DXMT")?.path,
-            "VKD3D_SHADER_CACHE_PATH": folder("VKD3D").flatMap { WinePaths.windowsPath($0, prefix: prefix) }
+            "VKD3D_SHADER_CACHE_PATH": folder("VKD3D").flatMap(drives.windowsPath)
         ].compactMapValues { $0 }
-        if fex, let directory = folder("FEX").flatMap({ WinePaths.windowsPath($0, prefix: prefix) }) {
+        if fex, let directory = folder("FEX").flatMap(drives.windowsPath) {
             options["FEX_DISKCACHE"] = "1"
             options["FEX_DISKCACHEPATH"] = directory
         }

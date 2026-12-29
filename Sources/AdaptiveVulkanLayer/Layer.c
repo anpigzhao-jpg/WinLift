@@ -44,8 +44,11 @@ typedef struct Device {
 } Device;
 
 typedef struct FrameReport {
-    char summary[128];
-    char raw[3072];
+    uint64_t streamID;
+    struct timespec recordedAt;
+    unsigned count, rawCount, cap;
+    double samples[MAX_SAMPLES];
+    unsigned rawSamples[MAX_SAMPLES];
 } FrameReport;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -138,15 +141,33 @@ static void createReportQueue(void) {
 
 static void writeReport(void *context) {
     FrameReport *report = context;
-    if (report->raw[0]) appendTelemetry("WINLIFT_FRAME_RAW_PATH", report->raw, strlen(report->raw));
-    if (report->summary[0]) {
-        size_t length = strlen(report->summary);
+    if (report->rawCount) {
+        char raw[3072];
+        size_t offset = (size_t)snprintf(raw, sizeof raw, "WINLIFT_RAW_V1 %ld %" PRIu64 " %lld.%03ld %u",
+            (long)getpid(), report->streamID, (long long)report->recordedAt.tv_sec,
+            report->recordedAt.tv_nsec / 1000000, report->rawCount);
+        for (unsigned i = 0; i < report->rawCount && offset < sizeof raw; ++i)
+            offset += (size_t)snprintf(raw + offset, sizeof raw - offset, " %u", report->rawSamples[i]);
+        if (offset + 1 < sizeof raw) {
+            raw[offset++] = '\n';
+            appendTelemetry("WINLIFT_FRAME_RAW_PATH", raw, offset);
+        }
+    }
+    if (report->count) {
+        double sum = 0;
+        for (unsigned i = 0; i < report->count; ++i) sum += report->samples[i];
+        qsort(report->samples, report->count, sizeof(double), compareSamples);
+        unsigned index = (95 * report->count + 99) / 100 - 1;
+        char summary[128];
+        size_t length = (size_t)snprintf(summary, sizeof summary, "\nWINLIFT_FRAME_V1 %ld %" PRIu64 " %u %u %u %u\n",
+            (long)getpid(), report->streamID, report->count, (unsigned)(1000 * sum / report->count),
+            (unsigned)(1000 * report->samples[index]), report->cap);
         if (getenv("WINLIFT_FRAME_LIVE_PATH")) {
-            appendTelemetry("WINLIFT_FRAME_LIVE_PATH", report->summary, length);
+            appendTelemetry("WINLIFT_FRAME_LIVE_PATH", summary, length);
         } else {
             int fd = dup(STDERR_FILENO);
             if (fd >= 0) {
-                if (fcntl(fd, F_SETNOSIGPIPE, 1) == 0) (void)write(fd, report->summary, length);
+                if (fcntl(fd, F_SETNOSIGPIPE, 1) == 0) (void)write(fd, summary, length);
                 close(fd);
             }
         }
@@ -156,11 +177,19 @@ static void writeReport(void *context) {
 }
 
 static void publishReport(const FrameReport *report) {
-    if (!report->raw[0] && !report->summary[0]) return;
+    if (!report->rawCount && !report->count) return;
     if (atomic_fetch_add_explicit(&pendingReports, 1, memory_order_relaxed) < MAX_PENDING_REPORTS) {
         FrameReport *copy = malloc(sizeof *copy);
         if (copy) {
-            *copy = *report;
+            copy->streamID = report->streamID;
+            copy->count = report->count;
+            copy->rawCount = report->rawCount;
+            copy->cap = report->cap;
+            memcpy(copy->samples, report->samples, report->count * sizeof *report->samples);
+            if (report->rawCount) {
+                copy->recordedAt = report->recordedAt;
+                memcpy(copy->rawSamples, report->rawSamples, report->rawCount * sizeof *report->rawSamples);
+            }
             pthread_once(&reportQueueOnce, createReportQueue);
             if (reportQueue) {
                 dispatch_async_f(reportQueue, copy, writeReport);
@@ -173,44 +202,31 @@ static void publishReport(const FrameReport *report) {
     atomic_fetch_sub_explicit(&pendingReports, 1, memory_order_relaxed);
 }
 
-static void recordRaw(Stream *stream, uint64_t now, uint64_t interval, char *raw, size_t size) {
+static void recordRaw(Stream *stream, uint64_t now, uint64_t interval, FrameReport *report) {
     if (!stream->rawStart) stream->rawStart = now;
     if (interval && interval <= UINT64_C(60000000000))
         stream->rawSamples[stream->rawCount++] = (unsigned)(interval / 1000);
     if (stream->rawCount < MAX_SAMPLES && now - stream->rawStart < second) return;
-    struct timespec realtime;
-    if (stream->rawCount && clock_gettime(CLOCK_REALTIME, &realtime) == 0) {
-        size_t offset = (size_t)snprintf(raw, size, "WINLIFT_RAW_V1 %ld %" PRIu64 " %lld.%03ld %u",
-            (long)getpid(), stream->id, (long long)realtime.tv_sec, realtime.tv_nsec / 1000000, stream->rawCount);
-        for (unsigned i = 0; i < stream->rawCount && offset < size; ++i)
-            offset += (size_t)snprintf(raw + offset, size - offset, " %u", stream->rawSamples[i]);
-        if (offset + 1 < size) {
-            raw[offset] = '\n';
-            raw[offset + 1] = '\0';
-        } else raw[0] = '\0';
+    if (stream->rawCount && clock_gettime(CLOCK_REALTIME, &report->recordedAt) == 0) {
+        report->rawCount = stream->rawCount;
+        memcpy(report->rawSamples, stream->rawSamples, stream->rawCount * sizeof *report->rawSamples);
     }
     stream->rawStart = now;
     stream->rawCount = 0;
 }
 
-static void recordPresent(Stream *stream, uint64_t now, char *line, size_t size, char *raw, size_t rawSize) {
+static void recordPresent(Stream *stream, uint64_t now, FrameReport *report) {
     uint64_t previous = stream->lastPresent;
     stream->lastPresent = now;
     if (!stream->windowStart) stream->windowStart = now;
     uint64_t interval = now > previous ? now - previous : 0;
-    if (getenv("WINLIFT_FRAME_RAW_PATH")) recordRaw(stream, now, previous ? interval : 0, raw, rawSize);
+    if (getenv("WINLIFT_FRAME_RAW_PATH")) recordRaw(stream, now, previous ? interval : 0, report);
     if (previous && interval >= 500000 && interval <= second && stream->count < MAX_SAMPLES)
         stream->samples[stream->count++] = (double)interval / 1000000.0;
     if (now - stream->windowStart < stream->samplePeriod && stream->count < MAX_SAMPLES) return;
     if (stream->count >= 8) {
-        double sum = 0;
-        for (unsigned i = 0; i < stream->count; ++i) sum += stream->samples[i];
-        qsort(stream->samples, stream->count, sizeof(double), compareSamples);
-        unsigned index = (95 * stream->count + 99) / 100 - 1;
-        snprintf(line, size, "\nWINLIFT_FRAME_V1 %ld %" PRIu64 " %u %u %u %u\n",
-                 (long)getpid(), stream->id, stream->count,
-                 (unsigned)(1000 * sum / stream->count),
-                 (unsigned)(1000 * stream->samples[index]), stream->cap);
+        report->count = stream->count;
+        memcpy(report->samples, stream->samples, stream->count * sizeof *report->samples);
     }
     stream->windowStart = now;
     stream->count = 0;
@@ -250,9 +266,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresen
     VkResult result = next(queue, info);
     if (stream && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
         FrameReport report;
-        report.summary[0] = report.raw[0] = '\0';
+        report.count = report.rawCount = 0;
         pthread_mutex_lock(&lock);
-        if (stream->id == streamID) recordPresent(stream, now, report.summary, sizeof report.summary, report.raw, sizeof report.raw);
+        if (stream->id == streamID) {
+            report.streamID = streamID;
+            report.cap = stream->cap;
+            recordPresent(stream, now, &report);
+        }
         pthread_mutex_unlock(&lock);
         publishReport(&report);
     }

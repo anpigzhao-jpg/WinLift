@@ -34,6 +34,10 @@ public enum WorkspacePaths {
     public static var caches: URL { LibraryStore().cacheDirectory }
 
     public static func renderingCache(for entry: AppEntry, runtime: WineRuntime, root: URL = WorkspacePaths.root) -> URL {
+        renderingCache(for: entry, engineKey: engineKey(for: runtime), root: root)
+    }
+
+    static func renderingCache(for entry: AppEntry, engineKey: String, root: URL) -> URL {
         let parent = LibraryStore(root: root).cacheDirectory.appendingPathComponent("Rendering", isDirectory: true)
         let proposed = parent.appendingPathComponent(namedFolder(entry.name, id: entry.id), isDirectory: true)
         let files = FileManager.default
@@ -45,7 +49,7 @@ public enum WorkspacePaths {
                 .first { identifier(in: $0.lastPathComponent) == entry.id }
             folder = previous ?? proposed
         }
-        return folder.appendingPathComponent(engineKey(for: runtime), isDirectory: true)
+        return folder.appendingPathComponent(engineKey, isDirectory: true)
     }
 
     static func namedFolder(_ name: String, id: UUID) -> String {

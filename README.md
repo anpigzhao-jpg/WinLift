@@ -9,6 +9,7 @@
 ### Features
 
 - **Choose where WinLift looks for Windows apps and games.** Quick Scan checks Downloads, common game and installation folders, and folders you add every 10 minutes. Full Disk Scan checks readable locations on local and mounted external disks every 30 minutes. Automatic scans pause when WinLift moves to the background or starts a game. Use the scan menu or Run Settings to set a mode or scan on demand.
+- **Clean up after Steam uninstalls.** When automatic scanning is enabled, WinLift checks its known Steam games when you return to the window. After Steam removes the installation, WinLift removes the card and moves the game's WinLift logs, caches, and local Steam data identified by App ID to the macOS Trash. Shared Windows folders and save locations without an App ID are kept.
 - **Configure each game.** Choose a Direct3D backend, mouse input path, DX12 frame queue, and Metal HUD settings. DXMT spatial upscaling and experimental FEX JIT caching are available for compatible games.
 - **Record and compare performance.** On macOS with `metalperftrace`, record presented FPS, GPU time, CPU path time, and the interval from GPU completion to presentation. Vulkan frame recording adds P95 and P99 submission intervals. Each benchmark can also store input-to-display latency measured from video.
 - **Tune Vulkan frame pacing.** WinLift can test a frame cap for Vulkan and DX12 games that present through Vulkan, then revert a cap if performance regresses. Low-input-latency mode disables WinLift's wait before presentation.
@@ -104,6 +105,8 @@ WinLift uses English folder names and ASCII file names for new managed files. An
 
 The main window opens while WinLift reads the library in the background. On the first Windows launch in a new bottle, bundled Wine initializes the environment and registers its font substitutions. Later launches reuse the prepared bottle and its rendering cache. Games can still compile new shaders as you reach new scenes.
 
+If the Steam window fails to open, quit Steam and right-click its card in WinLift to choose **Launch Steam in Compatibility Mode**. This uses software rendering for the Steam interface. Open **Diagnostics** to inspect the launch log.
+
 ### Validation and license
 
 GitHub Actions runs the core tests on macOS and uploads a universal launcher ZIP as a workflow artifact. The ZIP contains the launcher. Local validation covers Steam game import, DX11 Metal metrics, the DX12 two-frame queue, and Vulkan frame statistics. On an M1 Pro, the DX11 startup screen of *Scritchy Scratchy* at 1920×1200 recorded a median of about 86 FPS across three runs. Use it as a baseline for the same machine and scene.
@@ -119,6 +122,7 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 ### 能做什么
 
 - **选择自动搜索范围。** 快速扫描每 10 分钟检查「下载」、常用游戏和安装位置，以及你添加的文件夹。全盘扫描每 30 分钟检查本机和外接磁盘上的可读位置。WinLift 退到后台或开始启动游戏时会暂停自动扫描。可在扫描菜单或「运行设置」切换模式，扫描菜单也可立即手动扫描。
+- **自动清理 Steam 卸载残留。** 开启自动扫描后，切回 WinLift 时会检查库里已有的 Steam 游戏。确认 Steam 已卸载后，WinLift 会移除游戏卡片，把专属日志、缓存和按 Steam App ID 存放的本机数据移到废纸篓。共享的 Windows 目录和无法确认归属的存档会保留。
 - **为每款游戏配置运行方式。** 可选 Direct3D 后端、鼠标输入路径、DX12 帧队列和 Metal HUD。具备相应后端时，还可尝试 DXMT 空间升频与 FEX JIT 缓存。
 - **记录和对比性能。** 在支持 `metalperftrace` 的 macOS 上，记录实际呈现的 FPS、GPU 时间、CPU 路径时间和 GPU 完成后的呈现时间。Vulkan 逐帧记录可额外计算提交间隔的 P95/P99。可随基准记录录像实测的鼠标到画面延迟。
 - **自动试调 Vulkan 帧间隔。** 对兼容的 Vulkan 和经 Vulkan 呈现的 DX12 游戏，WinLift 会在开启自动调度时试用帧率上限，并在效果退步时撤回。低输入延迟模式会关闭 WinLift 在呈现前加入的限帧等待。
@@ -213,6 +217,8 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 WinLift 工作目录使用英文命名，新生成的受管理文件使用 ASCII 文件名。导入的 EXE 可以在卡片上保留原名，便携游戏文件夹里的文件也保留原名。升级带中文工作目录的旧版时，先退出 Steam 和 Windows 程序，再打开新版迁移目录及 Windows 的 Downloads 和 Temp 链接。
 
 主窗口打开后，WinLift 会在后台读取应用库。新容器首次运行 Windows 程序时，内置 Wine 会初始化环境并注册字体替换。之后启动会复用容器和渲染缓存。游戏进入新场景时仍可能需要编译新的着色器。
+
+Steam 窗口打不开时，可以先退出 Steam，再右键 WinLift 里的 Steam 卡片，选择「兼容启动 Steam」。这个模式让 Steam 客户端界面使用软件渲染。启动记录可在「诊断」里查看。
 
 ### 验证与许可证
 

@@ -10,6 +10,7 @@ public enum LaunchEvent: Equatable, Sendable {
     case running
     case output(String)
     case finished(Int32)
+    case steamRestarting
     case stopped
     case failed(String)
 }
@@ -30,6 +31,7 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     public func launch(entry: AppEntry, runtime: WineRuntime, crossOverBottle: String? = nil,
+                       steamCompatibilityMode: Bool = false,
                        diagnostics: DiagnosticRun? = nil,
                        onPerformance: (@Sendable (PerformanceSnapshot) -> Void)? = nil,
                        onProcessStarted: (@Sendable (Int32) -> Void)? = nil,
@@ -64,7 +66,7 @@ public final class WineLauncher: @unchecked Sendable {
             do {
                 try job.checkCancellation()
                 let plan = try LaunchPlan.make(entry: entry, runtime: runtime,
-                                               bottle: crossOverBottle, store: store)
+                                               bottle: crossOverBottle, store: store, steamCompatibilityMode: steamCompatibilityMode)
                 let bundled = RuntimeDiscovery.isBundledWine(runtime)
                 let fontPack = WineFontPack.bundled
                 let automatic = bundled && ((try? store.loadSettings().automaticGraphics) ?? true)
@@ -95,7 +97,7 @@ public final class WineLauncher: @unchecked Sendable {
                         let installed = try fontPack.install(in: prefix) { arguments in
                             if arguments.first == "rundll32.exe" { emit(AppLanguage.text("正在为此容器安装中英文字体…\n", "Installing Chinese and English fonts in this bottle…\n")) }
                             return try run(executable: runtime.executableURL, arguments: arguments,
-                                           plan: plan, job: job, diagnostics: archive, output: forward)
+                                           plan: plan, job: job, timeout: 25, diagnostics: archive, output: forward)
                         }
                         if installed { emit(AppLanguage.text("已安装中英文字体和回退规则。\n", "Installed Chinese and English fonts and fallback rules.\n")) }
                     } catch WinLiftError.cancelled {
@@ -130,7 +132,11 @@ public final class WineLauncher: @unchecked Sendable {
                 } else if runtime.kind == .gamePortingToolkit {
                     emit("Game Porting Toolkit · D3DMetal\n")
                 }
+                if steamCompatibilityMode {
+                    emit(AppLanguage.text("Steam · 使用软件渲染客户端界面。\n", "Steam · Using software rendering for the client interface.\n"))
+                }
                 emit(AppLanguage.text("启动 \(entry.name)\n", "Launching \(entry.name)\n"))
+                let steamBootstrap = entry.isSteamClient ? SteamBootstrapLog(in: plan.workingDirectory) : nil
                 let code = try run(executable: runtime.executableURL, arguments: plan.arguments,
                                    plan: plan, job: job, environment: session?.launchEnvironment(environment) ?? environment,
                                    diagnostics: archive, output: { chunk in session?.consume(chunk); forward(chunk) },
@@ -143,7 +149,12 @@ public final class WineLauncher: @unchecked Sendable {
                     onEvent(.running)
                 })
                 emit(AppLanguage.text("启动进程已退出（\(code)）。\n", "Launch process exited (\(code)).\n"))
-                complete(.finished(code))
+                if steamBootstrap?.isUpdateRestart(exitCode: code) == true {
+                    emit(AppLanguage.text("Steam 更新完成，客户端正在重启。\n", "Steam finished updating and is relaunching.\n"))
+                    complete(.steamRestarting)
+                } else {
+                    complete(.finished(code))
+                }
             } catch {
                 if (error as? WinLiftError) == .cancelled {
                     archive?.record(AppLanguage.text("启动已停止。\n", "Launch stopped.\n"))
@@ -165,26 +176,51 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     public func showSteamWindow(entry: AppEntry, runtime: WineRuntime) async throws {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store,
-                                           showSteamWindow: true)
-            var environment = plan.environment
-            if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
-                let graphics = GraphicsPlan.resolve(entry, enabled: false)
-                environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix, graphics: graphics)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                continuation.resume(with: Result { try requestSteamWindow(entry: entry, runtime: runtime) })
             }
+        }
+    }
 
-            // Steam forwards this request to its existing instance. If it
-            // has just quit, the same command opens a fresh client.
-            let request = Process()
-            request.executableURL = runtime.executableURL
-            request.arguments = plan.arguments
-            request.currentDirectoryURL = plan.workingDirectory
-            request.environment = environment
-            request.standardOutput = FileHandle.nullDevice
-            request.standardError = FileHandle.nullDevice
-            try request.run()
-        }.value
+    private func requestSteamWindow(entry: AppEntry, runtime: WineRuntime) throws {
+        let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store,
+                                       showSteamWindow: true)
+        var environment = plan.environment
+        if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
+            let graphics = GraphicsPlan.resolve(entry, enabled: false)
+            environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix, graphics: graphics)
+        }
+
+        // Steam forwards this request to its existing instance. If it
+        // has just quit, the same command opens a fresh client.
+        let request = Process()
+        request.executableURL = runtime.executableURL
+        request.arguments = plan.arguments
+        request.currentDirectoryURL = plan.workingDirectory
+        request.environment = environment
+        let archive = try? store.startDiagnosticRun(for: entry, runtime: runtime)
+        archive?.record(AppLanguage.text("请求显示 Steam 窗口。\n", "Requested the Steam window.\n"))
+        let pump = try OutputPump { archive?.record($0) }
+        request.standardOutput = pump.pipe.fileHandleForWriting
+        request.standardError = pump.pipe.fileHandleForWriting
+        let exited = DispatchGroup()
+        let bootstrap = SteamBootstrapLog(in: plan.workingDirectory)
+        exited.enter()
+        request.terminationHandler = { process in
+            archive?.record(AppLanguage.text("Steam 窗口请求已退出（\(process.terminationStatus)）。\n",
+                                             "Steam window request exited (\(process.terminationStatus)).\n"))
+            exited.leave()
+        }
+        do { try request.run() }
+        catch { pump.cancel(); throw error }
+        try? pump.pipe.fileHandleForWriting.close()
+        if exited.wait(timeout: .now() + .seconds(2)) == .success {
+            pump.drainPending()
+            if request.terminationStatus != 0 && !bootstrap.isUpdateRestart(exitCode: request.terminationStatus) {
+                throw WinLiftError.processFailed(AppLanguage.text("显示 Steam 窗口", "Opening the Steam window"), request.terminationStatus)
+            }
+        }
     }
 
     private func gameEnvironment(_ original: [String: String], entry: AppEntry, runtime: WineRuntime,
@@ -252,7 +288,7 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     private func run(executable: URL, arguments: [String], plan: LaunchPlan, job: LaunchJob,
-                     environment: [String: String]? = nil,
+                     environment: [String: String]? = nil, timeout: Int? = nil,
                      diagnostics: DiagnosticRun?,
                      output: @escaping @Sendable (String) -> Void, started: ((Int32) -> Void)? = nil) throws -> Int32 {
         let process = Process()
@@ -272,13 +308,51 @@ public final class WineLauncher: @unchecked Sendable {
         // open would prevent EOF and retain the output pump indefinitely.
         try? pump.pipe.fileHandleForWriting.close()
         started?(process.processIdentifier)
+        let deadline = timeout.map { seconds in
+            let work = DispatchWorkItem {
+                guard process.isRunning else { return }
+                process.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(1)) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds), execute: work)
+            return work
+        }
         process.waitUntilExit()
+        deadline?.cancel()
         pump.drainPending()
         // A detached Windows child can keep stdout alive after the Wine wrapper
         // exits. The pump drains it to EOF independently; never block on it or
         // close its pipe early, which could send SIGPIPE to the running app.
         try job.checkCancellation()
         return process.terminationStatus
+    }
+}
+
+struct SteamBootstrapLog {
+    private let path: URL
+    private let initialSize: UInt64
+    private let initialFileNumber: NSNumber?
+
+    init(in steamDirectory: URL) {
+        path = steamDirectory.appendingPathComponent("logs/bootstrap_log.txt")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path.path)
+        initialSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        initialFileNumber = attributes?[.systemFileNumber] as? NSNumber
+    }
+
+    func isUpdateRestart(exitCode: Int32) -> Bool {
+        guard exitCode == 42, let handle = try? FileHandle(forReadingFrom: path) else { return false }
+        defer { try? handle.close() }
+        guard let length = try? handle.seekToEnd() else { return false }
+        let fileNumber = (try? FileManager.default.attributesOfItem(atPath: path.path))?[.systemFileNumber] as? NSNumber
+        let offset = fileNumber == initialFileNumber && length >= initialSize ? initialSize : 0
+        // The updater writes its relaunch message near the end of its output.
+        let tail = length - min(length, 64 * 1024)
+        guard (try? handle.seek(toOffset: max(offset, tail))) != nil,
+              let data = try? handle.read(upToCount: 64 * 1024) else { return false }
+        return String(decoding: data, as: UTF8.self).contains("] Update complete, launching Steam...")
     }
 }
 
@@ -295,7 +369,8 @@ struct LaunchPlan {
     let preparation: Preparation?
 
     static func make(entry: AppEntry, runtime: WineRuntime, bottle: String?, store: LibraryStore,
-                     availableBottles: [String]? = nil, showSteamWindow: Bool = false) throws -> LaunchPlan {
+                     availableBottles: [String]? = nil, showSteamWindow: Bool = false,
+                     steamCompatibilityMode: Bool = false) throws -> LaunchPlan {
         guard FileManager.default.isExecutableFile(atPath: runtime.executableURL.path) else {
             throw WinLiftError.runtimeUnavailable(AppLanguage.text("找不到可执行的 Wine 程序，请检查设置。", "Check Run Settings for a valid Wine executable."))
         }
@@ -321,6 +396,10 @@ struct LaunchPlan {
         let workingDirectory = exe.deletingLastPathComponent()
         if showSteamWindow && (!entry.isSteamClient || runtime.kind != .wine) {
             throw WinLiftError.runtimeUnavailable(AppLanguage.text("显示 Steam 窗口需要 WinLift 的 Wine 容器。", "Opening the Steam window requires a WinLift Wine bottle."))
+        }
+        if steamCompatibilityMode && (!entry.isSteamClient || runtime.kind != .wine || showSteamWindow) {
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("Steam 界面兼容启动仅适用于 Wine 中的 Steam 客户端。",
+                                                                   "Steam interface compatibility mode requires the Steam client in Wine."))
         }
         if runtime.kind == .crossOver {
             guard entry.steamGame == nil else { throw WinLiftError.runtimeUnavailable(AppLanguage.text("此 Steam 游戏需要 WinLift 的内置 Wine。", "This Steam game requires WinLift's bundled Wine.")) }
@@ -366,6 +445,8 @@ struct LaunchPlan {
         let arguments: [String]
         if let game = entry.steamGame {
             arguments = [exe.path, "-applaunch", String(game.appID)] + userArguments
+        } else if steamCompatibilityMode {
+            arguments = [exe.path, "-cef-disable-gpu"] + userArguments.filter { $0.lowercased() != "-cef-disable-gpu" }
         } else if showSteamWindow || (entry.isSteamClient && installedPrefix != nil && userArguments.isEmpty) {
             arguments = [exe.path, Self.steamLibraryURL]
         } else {

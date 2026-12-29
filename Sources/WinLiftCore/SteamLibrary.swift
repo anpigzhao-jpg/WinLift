@@ -74,16 +74,8 @@ public enum SteamLibrary {
               let prefix = store.initializedBottle(containing: executable) else { return [] }
         let files = FileManager.default
         let steamapps = executable.deletingLastPathComponent().appendingPathComponent("steamapps")
-        let libraryFile = steamapps.appendingPathComponent("libraryfolders.vdf")
-        var libraries = [steamapps]
-        if let table = ValveKeyValues.read(libraryFile)?.object("libraryfolders") {
-            for (key, value) in table where UInt32(key) != nil {
-                let path = value.object?.string("path") ?? value.string
-                if let path, let library = WinePaths.hostURL(path, prefix: prefix) {
-                    libraries.append(library.appendingPathComponent("steamapps"))
-                }
-            }
-        }
+        let catalog = ValveKeyValues.read(steamapps.appendingPathComponent("libraryfolders.vdf"))?.object("libraryfolders")
+        let libraries = steamLibraries(steamapps, catalog: catalog, prefix: prefix)
 
         var apps = Set<UInt32>()
         var result: [AppEntry] = []
@@ -112,6 +104,61 @@ public enum SteamLibrary {
             }
         }
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    public static func confirmedUninstalledGames(known: [AppEntry], installed: [AppEntry], store: LibraryStore) -> [AppEntry] {
+        let installedKeys = Set(installed.filter { $0.steamGame != nil }.map { store.discoveryKey(for: $0) })
+        return known.filter { entry in
+            !Task.isCancelled && entry.steamGame != nil && !installedKeys.contains(store.discoveryKey(for: entry))
+                && uninstalledLibrary(for: entry, store: store) != nil
+        }
+    }
+
+    static func uninstalledLibrary(for entry: AppEntry, store: LibraryStore) -> URL? {
+        let executable = URL(fileURLWithPath: entry.executablePath)
+        guard let game = entry.steamGame, game.appID > 0,
+              executable.lastPathComponent.lowercased() == "steam.exe",
+              let prefix = store.initializedBottle(containing: executable) else { return nil }
+        let folder = URL(fileURLWithPath: game.installationPath)
+        let common = folder.deletingLastPathComponent()
+        let library = common.deletingLastPathComponent()
+        let files = FileManager.default
+        let manifest = "appmanifest_\(game.appID).acf"
+        // An unavailable library can look empty. Require successful reads of both parent directories.
+        guard common.lastPathComponent.lowercased() == "common", library.lastPathComponent.lowercased() == "steamapps",
+              let manifests = try? files.contentsOfDirectory(atPath: library.path),
+              !manifests.contains(where: { $0.caseInsensitiveCompare(manifest) == .orderedSame }),
+              let folders = try? files.contentsOfDirectory(atPath: common.path),
+              !folders.contains(where: { $0.caseInsensitiveCompare(folder.lastPathComponent) == .orderedSame }) else { return nil }
+
+        let steamapps = executable.deletingLastPathComponent().appendingPathComponent("steamapps")
+        let catalogFile = steamapps.appendingPathComponent("libraryfolders.vdf")
+        let catalog = ValveKeyValues.read(catalogFile)?.object("libraryfolders")
+        guard catalog != nil || !files.fileExists(atPath: catalogFile.path),
+              !steamLibraries(steamapps, catalog: catalog, prefix: prefix).contains(where: {
+                  files.fileExists(atPath: $0.appendingPathComponent(manifest).path)
+              }) else { return nil }
+        // Steam can leave a stale app ID in the original library after a successful uninstall.
+        // A registration in a different or offline library still protects the game from cleanup.
+        for registered in catalog?.values.filter({ $0.object?.object("apps")?[String(game.appID)] != nil }) ?? [] {
+            let path = registered.object?.string("path").flatMap { WinePaths.hostURL($0, prefix: prefix) }
+            let registeredLibrary = path?.appendingPathComponent("steamapps").resolvingSymlinksInPath()
+            guard registeredLibrary?.path == library.resolvingSymlinksInPath().path else { return nil }
+        }
+        return library
+    }
+
+    private static func steamLibraries(_ steamapps: URL, catalog: [String: ValveKeyValues]?, prefix: URL) -> [URL] {
+        var libraries = [steamapps]
+        if let catalog {
+            for (key, value) in catalog where UInt32(key) != nil {
+                let path = value.object?.string("path") ?? value.string
+                if let path, let library = WinePaths.hostURL(path, prefix: prefix) {
+                    libraries.append(library.appendingPathComponent("steamapps"))
+                }
+            }
+        }
+        return libraries
     }
 
     private static func primaryExecutable(in folder: URL, gameName: String, appID: UInt32) -> URL? {
@@ -144,21 +191,33 @@ enum WinePaths {
     }
 
     static func windowsPath(_ url: URL, prefix: URL) -> String? {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        let dosDevices = prefix.appendingPathComponent("dosdevices")
-        let drives = (try? FileManager.default.contentsOfDirectory(at: dosDevices, includingPropertiesForKeys: nil)) ?? []
-        let matches = drives.compactMap { drive -> (URL, Int)? in
-            let name = drive.lastPathComponent
-            guard name.utf8.count == 2, name.last == ":",
-                  let letter = name.lowercased().utf8.first, (97...122).contains(letter) else { return nil }
-            let base = drive.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-            guard base != drive.standardizedFileURL.pathComponents, path.starts(with: base) else { return nil }
-            return (drive, base.count)
+        DriveMappings(prefix: prefix).windowsPath(url)
+    }
+
+    struct DriveMappings {
+        private let drives: [(name: String, components: [String])]
+
+        init(prefix: URL) {
+            let dosDevices = prefix.appendingPathComponent("dosdevices")
+            let children = (try? FileManager.default.contentsOfDirectory(at: dosDevices, includingPropertiesForKeys: nil)) ?? []
+            drives = children.compactMap { drive in
+                let name = drive.lastPathComponent
+                guard name.utf8.count == 2, name.last == ":",
+                      let letter = name.lowercased().utf8.first, (97...122).contains(letter) else { return nil }
+                let base = drive.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                guard base != drive.standardizedFileURL.pathComponents else { return nil }
+                return (name.uppercased(), base)
+            }
         }
-        guard let (drive, depth) = matches.max(by: { $0.1 < $1.1 }) else { return nil }
-        let rest = path.dropFirst(depth)
-        guard rest.allSatisfy({ !$0.contains("\\") && !$0.contains(":") }) else { return nil }
-        return drive.lastPathComponent.uppercased() + "\\" + rest.joined(separator: "\\")
+
+        func windowsPath(_ url: URL) -> String? {
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            let matches = drives.filter { path.starts(with: $0.components) }
+            guard let drive = matches.max(by: { $0.components.count < $1.components.count }) else { return nil }
+            let rest = path.dropFirst(drive.components.count)
+            guard rest.allSatisfy({ !$0.contains("\\") && !$0.contains(":") }) else { return nil }
+            return drive.name + "\\" + rest.joined(separator: "\\")
+        }
     }
 }
 

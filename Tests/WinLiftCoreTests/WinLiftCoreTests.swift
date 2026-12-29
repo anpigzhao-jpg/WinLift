@@ -139,6 +139,114 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertNil(plan.preparation)
     }
 
+    func testSteamUninstallRequiresReadableLibraryAndMissingManifestAndGameFolder() throws {
+        let files = FileManager.default
+        let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
+        let prefix = store.bottleURL(for: UUID())
+        let client = prefix.appendingPathComponent("drive_c/Steam/steam.exe")
+        let steamapps = client.deletingLastPathComponent().appendingPathComponent("steamapps")
+        let common = steamapps.appendingPathComponent("common")
+        let game = common.appendingPathComponent("Game")
+        let manifest = steamapps.appendingPathComponent("appmanifest_42.acf")
+        try files.createDirectory(at: game, withIntermediateDirectories: true)
+        for file in ["system.reg", ".winlift-ready"] { try Data().write(to: prefix.appendingPathComponent(file)) }
+        try Data().write(to: manifest)
+
+        var entry = AppEntry(name: "Game", executablePath: client.path, architecture: .x64)
+        entry.steamGame = SteamGame(appID: 42, installationPath: game.path)
+        func confirmed(installed: [AppEntry] = []) -> [AppEntry] {
+            SteamLibrary.confirmedUninstalledGames(known: [entry], installed: installed, store: store)
+        }
+
+        XCTAssertTrue(confirmed().isEmpty)
+        try files.removeItem(at: manifest)
+        XCTAssertTrue(confirmed().isEmpty)
+        try files.removeItem(at: game)
+        XCTAssertEqual(confirmed().map(\.id), [entry.id])
+
+        var relocated = entry
+        relocated.steamGame = SteamGame(appID: 42, installationPath: temporary.appendingPathComponent("Moved Game").path)
+        XCTAssertTrue(confirmed(installed: [relocated]).isEmpty)
+        let catalog = steamapps.appendingPathComponent("libraryfolders.vdf")
+        try Data(#""libraryfolders" {"1" {"path" "D:\\SteamLibrary" "apps" {"42" "12345"}}}"#.utf8).write(to: catalog)
+        XCTAssertTrue(confirmed().isEmpty, "An offline library still registers this game")
+        let stale = "\"libraryfolders\" {\"0\" {\"path\" \"\(client.deletingLastPathComponent().path)\" \"apps\" {\"42\" \"12345\"}}}"
+        try Data(stale.utf8).write(to: catalog)
+        XCTAssertEqual(confirmed().map(\.id), [entry.id], "The old library no longer has the install or manifest")
+        try files.removeItem(at: catalog)
+        try files.removeItem(at: common)
+        XCTAssertTrue(confirmed().isEmpty)
+    }
+
+    func testSteamUninstallRecyclesOwnedDataAndCanRetryPartialCleanup() throws {
+        let files = FileManager.default
+        let root = temporary.resolvingSymlinksInPath().appendingPathComponent("WinLift")
+        let store = LibraryStore(root: root)
+        let prefix = store.bottleURL(for: UUID())
+        let steam = prefix.appendingPathComponent("drive_c/Steam")
+        let steamapps = steam.appendingPathComponent("steamapps")
+        let game = steamapps.appendingPathComponent("common/Game")
+        let manifest = steamapps.appendingPathComponent("appmanifest_42.acf")
+        try files.createDirectory(at: game.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for marker in ["system.reg", ".winlift-ready"] { try Data().write(to: prefix.appendingPathComponent(marker)) }
+
+        var entry = AppEntry(name: "Game", executablePath: steam.appendingPathComponent("steam.exe").path, architecture: .x64)
+        entry.steamGame = SteamGame(appID: 42, installationPath: game.path)
+        let id = entry.id.uuidString
+        let cache = store.cacheDirectory.appendingPathComponent("Rendering/Renamed-\(id)")
+        let saves = steam.appendingPathComponent("userdata/1234/42")
+        let cacheOfOtherGame = steamapps.appendingPathComponent("shadercache/43")
+        let sharedProfile = prefix.appendingPathComponent("drive_c/users/test/AppData/Local/Shared")
+        let steamCache = steamapps.appendingPathComponent("shadercache/42")
+        let external = temporary.appendingPathComponent("ExternalCache")
+        for folder in [cache, saves, cacheOfOtherGame, sharedProfile, steamCache, external] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let link = store.cacheDirectory.appendingPathComponent("Rendering/Linked-\(id)")
+        try files.createSymbolicLink(at: link, withDestinationURL: external)
+        let performance = store.configurationDirectory.appendingPathComponent("Performance/\(id).json")
+        try files.createDirectory(at: performance.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: performance)
+
+        let logGroup: URL
+        do {
+            let run = try store.startDiagnosticRun(for: entry)
+            logGroup = run.directory.deletingLastPathComponent()
+            try withExtendedLifetime(run) {
+                XCTAssertFalse(try SteamLibrary.recycleUninstalledData(for: entry, store: store) { _ in
+                    XCTFail("No files should move while the diagnostic run is active")
+                })
+            }
+        }
+        let obsolete = [logGroup, cache, saves, steamCache, performance]
+        let obsoletePaths = Set(obsolete.compactMap { store.relativeComponents($0, in: root) })
+        XCTAssertEqual(obsoletePaths.count, obsolete.count)
+        let recovered = temporary.appendingPathComponent("Recovered")
+        try files.createDirectory(at: recovered, withIntermediateDirectories: true)
+        var moves: [[String]] = []
+        func recycle(_ source: URL) throws {
+            let path = try XCTUnwrap(store.relativeComponents(source, in: root))
+            try files.moveItem(at: source, to: recovered.appendingPathComponent("\(moves.count)-\(source.lastPathComponent)"))
+            moves.append(path)
+        }
+
+        try Data().write(to: manifest)
+        XCTAssertFalse(try SteamLibrary.recycleUninstalledData(for: entry, store: store, recycle: recycle))
+        XCTAssertTrue(moves.isEmpty)
+        try files.removeItem(at: manifest)
+
+        XCTAssertThrowsError(try SteamLibrary.recycleUninstalledData(for: entry, store: store) { source in
+            guard moves.isEmpty else { throw CocoaError(.fileWriteNoPermission) }
+            try recycle(source)
+        })
+        XCTAssertEqual(moves.count, 1)
+        XCTAssertTrue(try SteamLibrary.recycleUninstalledData(for: entry, store: store, recycle: recycle))
+        XCTAssertEqual(Set(moves), obsoletePaths)
+        for folder in [cacheOfOtherGame, sharedProfile, link, external] {
+            XCTAssertTrue(files.fileExists(atPath: folder.path))
+        }
+    }
+
     func testCustomSteamLocationAndEpicManifestUseOriginalBottle() throws {
         let files = FileManager.default
         let store = LibraryStore(root: temporary.appendingPathComponent("WinLift"))
@@ -309,7 +417,7 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertFalse(files.fileExists(atPath: oldDownloads.path))
     }
 
-    func testSteamWindowRequestUsesInstalledPrefixAndPreservesGameLaunch() throws {
+    func testSteamWindowRequestUsesInstalledPrefixAndPreservesGameLaunch() async throws {
         let store = LibraryStore(root: temporary.appendingPathComponent("data"))
         let prefix = store.bottleURL(for: UUID())
         let exe = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam/Steam.exe")
@@ -337,6 +445,9 @@ final class WinLiftCoreTests: XCTestCase {
                                           showSteamWindow: true)
         XCTAssertEqual(showing.arguments, opening.arguments)
         XCTAssertEqual(showing.environment["WINEPREFIX"], opening.environment["WINEPREFIX"])
+        let repaired = try LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store,
+                                           steamCompatibilityMode: true)
+        XCTAssertEqual(repaired.arguments, [client.executablePath, "-cef-disable-gpu", "-silent"])
 
         var game = client
         game.gameSettings = nil
@@ -345,6 +456,17 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertEqual(playing.arguments, [client.executablePath, "-applaunch", "12345"])
         XCTAssertThrowsError(try LaunchPlan.make(entry: game, runtime: runtime, bottle: nil, store: store,
                                                  showSteamWindow: true))
+        XCTAssertThrowsError(try LaunchPlan.make(entry: game, runtime: runtime, bottle: nil, store: store,
+                                                 steamCompatibilityMode: true))
+        let failing = try fakeRuntime(script: "#!/bin/sh\nprintf 'test Steam startup failure\\n'\nexit 23\n")
+        do {
+            try await WineLauncher(root: store.root).showSteamWindow(entry: client, runtime: failing)
+            XCTFail("An early Steam window launch failure must be reported")
+        } catch let error as WinLiftError {
+            guard case .processFailed(_, 23) = error else { return XCTFail("Unexpected launch error: \(error)") }
+        }
+        let log = try String(contentsOf: store.logURL(for: client.id), encoding: .utf8)
+        XCTAssertTrue(log.contains("test Steam startup failure"))
     }
 
     func testFontPackPreservesExistingFontsAndRetriesIncompleteRegistration() throws {
@@ -371,7 +493,7 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertThrowsError(try pack.install(in: prefix) { $0.first == "reg.exe" ? 1 : 0 })
         XCTAssertTrue(try pack.install(in: prefix) { arguments in
             if arguments.first == "rundll32.exe" {
-                XCTAssertTrue(arguments.last?.hasPrefix(#"C:\windows\Temp\winlift-fonts-"#) == true)
+                XCTAssertTrue(arguments.last?.hasPrefix(#"C:\windows\WinLiftFontSetup\winlift-fonts-"#) == true)
             }
             return 0
         })
@@ -380,7 +502,33 @@ final class WinLiftCoreTests: XCTestCase {
             return 1
         })
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
-        XCTAssertEqual(try String(contentsOf: windowsFonts.appendingPathComponent("new.otf"), encoding: .utf8), "new font")
+        let installed = windowsFonts.appendingPathComponent("new.otf")
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
+        try files.removeItem(at: installed)
+        XCTAssertThrowsError(try pack.install(in: prefix) { $0.first == "reg.exe" ? 1 : 0 })
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
+        XCTAssertFalse(files.fileExists(atPath: prefix.appendingPathComponent(".winlift-fonts").path))
+        XCTAssertTrue(try pack.install(in: prefix) { _ in 0 })
+        try Data().write(to: installed)
+        XCTAssertTrue(try pack.install(in: prefix) { _ in 0 })
+        XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
+        XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
+    }
+
+    func testSteamUpdaterExitRequiresRelaunchMessageFromThisRun() throws {
+        let logs = temporary.appendingPathComponent("logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let path = logs.appendingPathComponent("bootstrap_log.txt")
+        let relaunch = Data("[2026-12-26 23:10:50] Update complete, launching Steam...\r\n".utf8)
+        try relaunch.write(to: path)
+        let currentRun = SteamBootstrapLog(in: temporary)
+        XCTAssertFalse(currentRun.isUpdateRestart(exitCode: 42))
+        let writer = try FileHandle(forWritingTo: path)
+        try writer.seekToEnd()
+        try writer.write(contentsOf: relaunch)
+        try writer.close()
+        XCTAssertTrue(currentRun.isUpdateRestart(exitCode: 42))
+        XCTAssertFalse(currentRun.isUpdateRestart(exitCode: 1))
     }
 
     func testManagedEnglishNamesReuseAnExistingRenderingCache() throws {

@@ -17,16 +17,22 @@ struct WineFontPack {
         let version = try String(contentsOf: directory.appendingPathComponent("revision"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let marker = prefix.appendingPathComponent(".winlift-fonts")
-        if (try? String(contentsOf: marker, encoding: .utf8)) == version { return false }
+        let sources = try fontFiles()
+        let fonts = prefix.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
+        if (try? String(contentsOf: marker, encoding: .utf8)) == version &&
+            sources.allSatisfy({ !fontState(at: fonts.appendingPathComponent($0.lastPathComponent)).needsCopy }) { return false }
         Self.installationLock.lock()
         defer { Self.installationLock.unlock() }
-        if (try? String(contentsOf: marker, encoding: .utf8)) == version { return false }
-
-        try copyFonts(in: prefix)
         let files = FileManager.default
+        let revisionMatches = (try? String(contentsOf: marker, encoding: .utf8)) == version
+        let repairedFiles = try copyFonts(sources, to: fonts) {
+            if revisionMatches { try files.removeItem(at: marker) }
+        }
+        if revisionMatches && !repairedFiles { return false }
+
         let rules = try String(contentsOf: directory.appendingPathComponent("compatibility.inf"), encoding: .utf8)
         let windows = prefix.appendingPathComponent("drive_c/windows", isDirectory: true)
-        let temporary = windows.appendingPathComponent("Temp", isDirectory: true)
+        let temporary = windows.appendingPathComponent("WinLiftFontSetup", isDirectory: true)
         try files.createDirectory(at: temporary, withIntermediateDirectories: true)
 
         let installer = temporary.appendingPathComponent("winlift-fonts-\(UUID().uuidString).inf")
@@ -47,17 +53,30 @@ struct WineFontPack {
     func stageFonts(in prefix: URL) throws {
         Self.installationLock.lock()
         defer { Self.installationLock.unlock() }
-        try copyFonts(in: prefix)
+        _ = try copyFonts(fontFiles(), to: prefix.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true))
     }
 
-    private func copyFonts(in prefix: URL) throws {
+    private func fontFiles() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { ["ttf", "otf", "ttc"].contains($0.pathExtension.lowercased()) }
+    }
+
+    private func fontState(at destination: URL) -> (needsCopy: Bool, replaceEmpty: Bool) {
+        let existing = try? destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        let empty = existing?.isRegularFile == true && existing?.isSymbolicLink == false && existing?.fileSize == 0
+        let missing = existing?.isSymbolicLink != true && !FileManager.default.fileExists(atPath: destination.path)
+        return (empty || missing, empty)
+    }
+
+    private func copyFonts(_ sources: [URL], to fonts: URL, beforeRepair: () throws -> Void = {}) throws -> Bool {
         let files = FileManager.default
-        let fonts = prefix.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
         try files.createDirectory(at: fonts, withIntermediateDirectories: true)
-        for source in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            where ["ttf", "otf", "ttc"].contains(source.pathExtension.lowercased()) {
+        var copied = false
+        for source in sources {
             let destination = fonts.appendingPathComponent(source.lastPathComponent)
-            guard !files.fileExists(atPath: destination.path) else { continue }
+            let state = fontState(at: destination)
+            guard state.needsCopy else { continue }
+            if !copied { try beforeRepair() }
             let partial = fonts.appendingPathComponent(".Copy-\(UUID().uuidString)")
             defer { try? files.removeItem(at: partial) }
             #if canImport(Darwin)
@@ -66,7 +85,13 @@ struct WineFontPack {
             let cloned = false
             #endif
             if !cloned { try files.copyItem(at: source, to: partial) }
-            try files.moveItem(at: partial, to: destination)
+            if state.replaceEmpty {
+                _ = try files.replaceItemAt(destination, withItemAt: partial)
+            } else {
+                try files.moveItem(at: partial, to: destination)
+            }
+            copied = true
         }
+        return copied
     }
 }

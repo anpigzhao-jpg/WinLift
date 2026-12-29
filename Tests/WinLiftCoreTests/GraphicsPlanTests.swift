@@ -44,6 +44,32 @@ final class GraphicsPlanTests: XCTestCase {
         XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .engineDefault)
     }
 
+    func testGraphicsImportsFollowInPlaceUpdatesAndReplacedExecutables() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("Game.exe")
+        let update = directory.appendingPathComponent("Update.exe")
+        let files = FileManager.default
+        let date = Date(timeIntervalSince1970: 1600000000)
+        try writePE(["d3d11.dll"], to: executable)
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: executable.path)
+        let entry = AppEntry(name: "Game", executablePath: executable.path, architecture: .x64)
+        XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .direct3D11)
+        XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .direct3D11)
+
+        try writePE(["d3d12.dll"], to: update)
+        let writer = try FileHandle(forWritingTo: executable)
+        try writer.write(contentsOf: Data(contentsOf: update))
+        try writer.close()
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: executable.path)
+        XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .direct3D12)
+
+        try writePE(["vulkan-1.dll"], to: update)
+        try Data(contentsOf: update).write(to: executable, options: .atomic)
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: executable.path)
+        XCTAssertEqual(GraphicsPlan.resolve(entry, enabled: true).backend, .vulkan)
+    }
+
     func testDX10UsesDXMTAndDragonsDogmaUsesDX9WithoutVulkanPacing() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

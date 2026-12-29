@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum PEArchitecture: String, Codable, Sendable, CaseIterable {
     case x86, x64, arm64
@@ -89,7 +94,16 @@ public enum PEInspector {
     static func importedLibraries(_ url: URL) -> Set<String> {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd() else { return [] }
+        guard let revision = ImportRevision(handle.fileDescriptor) else { return [] }
+        if let cached = importCache.libraries(for: revision) { return cached }
+        let libraries = readImportedLibraries(handle, size: revision.size)
+        if ImportRevision(handle.fileDescriptor) == revision {
+            importCache.remember(libraries, for: revision)
+        }
+        return libraries
+    }
+
+    private static func readImportedLibraries(_ handle: FileHandle, size: UInt64) -> Set<String> {
         func read(_ offset: UInt64, _ count: Int) -> Data? {
             guard offset <= size, UInt64(count) <= size - offset else { return nil }
             do {
@@ -143,6 +157,64 @@ public enum PEInspector {
             libraries.insert(library.lowercased())
         }
         return []
+    }
+
+    private struct ImportRevision: Hashable {
+        let device: dev_t
+        let inode: ino_t
+        let size: UInt64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init?(_ descriptor: Int32) {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = UInt64(info.st_size)
+            #if canImport(Darwin)
+            let modified = info.st_mtimespec
+            let changed = info.st_ctimespec
+            #else
+            let modified = info.st_mtim
+            let changed = info.st_ctim
+            #endif
+            modifiedSeconds = Int(modified.tv_sec)
+            modifiedNanoseconds = Int(modified.tv_nsec)
+            changedSeconds = Int(changed.tv_sec)
+            changedNanoseconds = Int(changed.tv_nsec)
+        }
+    }
+
+    private static let importCache = ImportCache()
+
+    private final class ImportCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [ImportRevision: Set<String>] = [:]
+        private var slots: [ImportRevision] = []
+        private var nextSlot = 0
+
+        func libraries(for revision: ImportRevision) -> Set<String>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return values[revision]
+        }
+
+        func remember(_ libraries: Set<String>, for revision: ImportRevision) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard values[revision] == nil else { return }
+            if slots.count < 512 {
+                slots.append(revision)
+            } else {
+                values.removeValue(forKey: slots[nextSlot])
+                slots[nextSlot] = revision
+                nextSlot = (nextSlot + 1) % slots.count
+            }
+            values[revision] = libraries
+        }
     }
 
     private static func little16(_ data: Data, _ index: Int) -> UInt16 {

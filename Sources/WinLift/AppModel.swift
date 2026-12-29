@@ -170,6 +170,7 @@ final class AppModel: ObservableObject {
     private var launchProfiles: [UUID: (PerformanceConfiguration, String, WineRuntime)] = [:]
     private var benchmarkTask: Task<Void, Never>?
     private var steamMonitors: [UUID: SteamAdaptiveMonitor] = [:]
+    private var cleaningSteamGames: Set<UUID> = []
     private var runningSteamRuntime: [UUID: WineRuntime] = [:]
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
@@ -362,12 +363,14 @@ final class AppModel: ObservableObject {
         importing = true
         Task {
             let store = self.store
-            let found = await Task.detached(priority: .utility) {
+            let (found, uninstalled) = await Task.detached(priority: .utility) {
                 let steam = LibraryDiscovery.installed(in: store, clients: known).filter { $0.librarySource == .steam }
-                return LibraryDiscovery.preparedEntries(steam, existing: existing, automaticGraphics: automatic, store: store)
+                let uninstalled = SteamLibrary.confirmedUninstalledGames(known: existing, installed: steam, store: store)
+                let entries = LibraryDiscovery.preparedEntries(steam, existing: existing, automaticGraphics: automatic, store: store)
+                return (entries, uninstalled)
             }.value
+            let added = await mergeDiscoveries(found, uninstalledSteamGames: uninstalled)
             importing = false
-            let added = mergeDiscoveries(found)
             if found.isEmpty {
                 errorMessage = entries.contains(where: \.isSteamInstaller)
                     ? AppLanguage.text("请启动库中的 SteamSetup 并完成安装，然后再点「导入 Steam 游戏」。",
@@ -378,7 +381,8 @@ final class AppModel: ObservableObject {
             }
             let games = found.filter { $0.steamGame != nil }
             appendLog(AppLanguage.text("Steam · 找到 \(games.count) 款已安装游戏，新增 \(added) 款", "Steam · Installed games found \(games.count) · Added \(added)"))
-            if games.isEmpty {
+            let remainingIDs = Set(entries.map(\.id))
+            if games.isEmpty, uninstalled.allSatisfy({ remainingIDs.contains($0.id) }) {
                 errorMessage = AppLanguage.text("已经找到 Steam。请在 Steam 中安装一款游戏，再点「导入 Steam 游戏」。",
                                                "Steam was found. Install a game in Steam, then choose Import Steam Games.")
             }
@@ -408,7 +412,7 @@ final class AppModel: ObservableObject {
         scanningLibrary = false
     }
 
-    func refreshVisibleLibrary() {
+    func refreshVisibleLibrary(checkSteamUninstalls: Bool = false) {
         guard canScanAutomatically, let interval = libraryScanMode.automaticRefreshInterval,
               libraryScanTask == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -417,6 +421,14 @@ final class AppModel: ObservableObject {
             refreshLibrary(includeFolders: true)
         } else if workspaceRefreshNeeded {
             refreshLibrary(includeFolders: false)
+        } else if checkSteamUninstalls, entries.contains(where: { $0.steamGame != nil }) {
+            let known = entries.filter { $0.steamGame != nil }
+            let mode = libraryScanMode
+            libraryScanTask = Task.detached(priority: .utility) { [weak self, store] in
+                let uninstalled = SteamLibrary.confirmedUninstalledGames(known: known, installed: [], store: store)
+                _ = await self?.applyLibraryScan([], mode: mode, uninstalledSteamGames: uninstalled)
+                await self?.finishLibraryScan(retryWorkspace: false)
+            }
         } else if libraryRefreshTimer == nil {
             let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] fired in
                 MainActor.assumeIsolated {
@@ -463,8 +475,14 @@ final class AppModel: ObservableObject {
         let extra = scanFolders
         let automatic = automaticGraphics
         libraryScanTask = Task.detached(priority: .background) { [weak self, store] in
-            let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: includeFolders ? mode : .quick, known: known)
-            let matches = LibraryDiscovery.preparedEntries(workspace, existing: known, automaticGraphics: automatic, store: store)
+            let uninstalled = SteamLibrary.confirmedUninstalledGames(known: known, installed: [], store: store)
+            guard let current = await self?.applyLibraryScan([], mode: mode, uninstalledSteamGames: uninstalled),
+                  !Task.isCancelled else {
+                await self?.finishLibraryScan(retryWorkspace: refreshWorkspace)
+                return
+            }
+            let workspace = LibraryDiscovery.scanWorkspace(store: store, mode: includeFolders ? mode : .quick, known: current)
+            let matches = LibraryDiscovery.preparedEntries(workspace, existing: current, automaticGraphics: automatic, store: store)
             let existing = await self?.applyLibraryScan(matches, mode: mode)
             if includeFolders, !Task.isCancelled, let existing {
                 let roots = extra.map { URL(fileURLWithPath: $0, isDirectory: true) } + LibraryDiscovery.folders(for: mode)
@@ -476,9 +494,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func applyLibraryScan(_ entries: [AppEntry], mode: LibraryScanMode) -> [AppEntry]? {
+    private func applyLibraryScan(_ entries: [AppEntry], mode: LibraryScanMode,
+                                  uninstalledSteamGames: [AppEntry] = []) async -> [AppEntry]? {
         guard !Task.isCancelled, libraryScanMode == mode, hasForegroundLibrary else { return nil }
-        mergeDiscoveries(entries)
+        await mergeDiscoveries(entries, uninstalledSteamGames: uninstalledSteamGames)
         return self.entries
     }
 
@@ -494,16 +513,19 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    private func mergeDiscoveries(_ found: [AppEntry]) -> Int {
-        guard !found.isEmpty else { return 0 }
-        var result = entries
+    private func mergeDiscoveries(_ found: [AppEntry], uninstalledSteamGames: [AppEntry] = []) async -> Int {
+        guard !found.isEmpty || !uninstalledSteamGames.isEmpty else { return 0 }
+        let removed = await recycleSteamUninstalls(uninstalledSteamGames)
+        let removedIDs = Set(removed.map(\.id))
+        var result = entries.filter { !removedIDs.contains($0.id) }
         var indices: [String: Int] = [:]
         for (index, entry) in result.enumerated() {
             indices[store.discoveryKey(for: entry)] = index
             if let source = entry.importedFrom { indices[source] = index }
         }
         var added = 0
-        var newSteamGames: [String: AppEntry] = [:]
+        var changedSteamGames: [String: AppEntry] = [:]
+        for entry in removed { changedSteamGames[entry.executablePath] = entry }
         for entry in found {
             let key = store.discoveryKey(for: entry)
             guard !removedDiscoveries.contains(key) else { continue }
@@ -517,16 +539,25 @@ final class AppModel: ObservableObject {
                 indices[key] = result.count
                 result.append(entry)
                 added += 1
-                if entry.steamGame != nil { newSteamGames[entry.executablePath] = entry }
+                if entry.steamGame != nil { changedSteamGames[entry.executablePath] = entry }
             }
         }
         if result != entries {
+            do { try store.save(result) }
+            catch {
+                errorMessage = AppLanguage.text("保存应用库失败：\(error.localizedDescription)", "Could not save the app library (\(error.localizedDescription)).")
+                return 0
+            }
             entries = result
-            save()
+            for entry in removed { forgetEntryState(entry) }
+            if !removed.isEmpty {
+                appendLog(AppLanguage.text("Steam · 已清理 \(removed.count) 款卸载游戏的本机残留",
+                                           "Steam · Cleaned up local data for \(removed.count) uninstalled games"))
+            }
         }
-        if let runtime, !newSteamGames.isEmpty {
+        if let runtime, !changedSteamGames.isEmpty {
             Task {
-                for game in newSteamGames.values {
+                for game in changedSteamGames.values {
                     do { try await launcher.refreshSteamRules(for: game, runtime: runtime) }
                     catch { appendLog(error.localizedDescription) }
                 }
@@ -535,8 +566,39 @@ final class AppModel: ObservableObject {
         return added
     }
 
-    func launch(_ entry: AppEntry) {
-        guard workspaceReady, states[entry.id]?.active != true else { return }
+    private func recycleSteamUninstalls(_ candidates: [AppEntry]) async -> [AppEntry] {
+        let uninstalled = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let pending = entries.filter { entry in
+            guard let previous = uninstalled[entry.id], states[entry.id]?.active != true,
+                  benchmarkID != entry.id, steamMonitors[entry.id] == nil,
+                  !cleaningSteamGames.contains(entry.id) else { return false }
+            return previous.steamGame == entry.steamGame && previous.executablePath == entry.executablePath
+        }
+        guard !pending.isEmpty else { return [] }
+        let ids = pending.map(\.id)
+        cleaningSteamGames.formUnion(ids)
+        defer { cleaningSteamGames.subtract(ids) }
+        let (recycled, failures) = await Task.detached(priority: .utility) { [store] in
+            var recycled: [AppEntry] = []
+            var failures: [String] = []
+            for entry in pending {
+                do {
+                    if try SteamLibrary.recycleUninstalledData(for: entry, store: store) { recycled.append(entry) }
+                } catch { failures.append("\(entry.name) · \(error.localizedDescription)") }
+            }
+            return (recycled, failures)
+        }.value
+        for failure in failures {
+            appendLog(AppLanguage.text("Steam 清理失败，下次扫描会重试 · \(failure)",
+                                       "Steam cleanup failed and will retry on the next scan · \(failure)"))
+        }
+        return recycled.filter { previous in
+            entries.contains { $0.id == previous.id && $0.steamGame == previous.steamGame && $0.executablePath == previous.executablePath }
+        }
+    }
+
+    func launch(_ entry: AppEntry, steamCompatibilityMode: Bool = false) {
+        guard workspaceReady, states[entry.id]?.active != true, !cleaningSteamGames.contains(entry.id) else { return }
         guard let runtime, configurationReady else {
             pendingLaunchIDs.insert(entry.id)
             showSettings = true
@@ -577,6 +639,7 @@ final class AppModel: ObservableObject {
             let profile = PerformanceConfiguration(entry: benchmarkEntry)
             let engine = WorkspacePaths.engineKey(for: runtime)
             try launcher.launch(entry: entry, runtime: runtime, crossOverBottle: runtime.kind == .crossOver ? bottle : nil,
+                                steamCompatibilityMode: steamCompatibilityMode,
                                 diagnostics: diagnostics,
                                 onPerformance: { [weak self] snapshot in
                 Task { @MainActor [weak self] in
@@ -629,8 +692,18 @@ final class AppModel: ObservableObject {
             let success: AppRunState = entry.steamGame == nil ? .finished : .handedToSteam
             states[entry.id] = code == 0 ? success : .exited(code)
             if code != 0 { steamMonitors[entry.id]?.stop() }
+            if entry.isSteamClient && code != 0 {
+                errorMessage = AppLanguage.text("Steam 启动进程退出（\(code)）。可查看诊断，或退出 Steam 后右键卡片选择「兼容启动 Steam」。",
+                                                "The Steam launcher exited (\(code)). Check Diagnostics, or quit Steam and choose Launch Steam in Compatibility Mode from its card.")
+            }
             if entry.steamGame == nil && code == 0 { workspaceRefreshNeeded = true }
             appendLog(AppLanguage.text("\(entry.name) · 进程结束（\(code)）", "\(entry.name) · Process exited (\(code))"))
+            refreshVisibleLibrary()
+        case .steamRestarting:
+            runningSteamRuntime.removeValue(forKey: entry.id)
+            states[entry.id] = .handedToSteam
+            workspaceRefreshNeeded = true
+            appendLog(AppLanguage.text("Steam 更新完成，正在重启", "Steam finished updating and is relaunching"))
             refreshVisibleLibrary()
         case .stopped:
             runningSteamRuntime.removeValue(forKey: entry.id)
@@ -703,7 +776,7 @@ final class AppModel: ObservableObject {
     }
 
     func benchmark(_ entry: AppEntry, scene: String, condition: CacheCondition, seconds: Int, input: Double?) {
-        guard benchmarkTask == nil else { return }
+        guard benchmarkTask == nil, !cleaningSteamGames.contains(entry.id) else { return }
         guard let (configuration, engine, runtime) = launchProfiles[entry.id] else {
             errorMessage = AppLanguage.text("请先用 WinLift 启动这个游戏，再开始记录基准。", "Launch this game through WinLift before recording a benchmark.")
             return
@@ -766,19 +839,25 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ entry: AppEntry) {
-        guard states[entry.id]?.active != true else { return }
+        guard states[entry.id]?.active != true, !cleaningSteamGames.contains(entry.id) else { return }
         removedDiscoveries.insert(store.discoveryKey(for: entry))
         if let source = entry.importedFrom { removedDiscoveries.insert(source) }
         persistSettings()
         entries.removeAll { $0.id == entry.id }
+        forgetEntryState(entry)
+        saveSettings(for: entry)
+    }
+
+    private func forgetEntryState(_ entry: AppEntry) {
         pendingLaunchIDs.remove(entry.id)
         states.removeValue(forKey: entry.id)
         performance.removeValue(forKey: entry.id)
-        steamMonitors[entry.id]?.stop()
+        steamMonitors.removeValue(forKey: entry.id)?.stop()
         processIDs.removeValue(forKey: entry.id)
         launchProfiles.removeValue(forKey: entry.id)
         runFolders.removeValue(forKey: entry.id)
-        saveSettings(for: entry)
+        benchmarkHistory.removeValue(forKey: entry.id)
+        if shownPerformanceID == entry.id { shownPerformanceID = nil }
     }
 
     func probeRuntime() {

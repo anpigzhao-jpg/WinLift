@@ -388,6 +388,12 @@ private struct ApplicationCard: View {
         }.padding(15).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line))
             .contextMenu {
+                if entry.isSteamClient && model.lowLatencyAvailable {
+                    Button(AppLanguage.text("兼容启动 Steam", "Launch Steam in Compatibility Mode")) {
+                        model.launch(entry, steamCompatibilityMode: true)
+                    }.disabled(state?.active == true)
+                    Divider()
+                }
                 if model.lowLatencyAvailable {
                     Toggle(AppLanguage.text("低输入延迟", "Low Input Latency"), isOn: Binding(
                         get: { entry.lowInputLatency == true },

@@ -14,7 +14,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshVisibleLibrary() }
+    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshVisibleLibrary(checkSteamUninstalls: true) }
     func applicationDidResignActive(_ notification: Notification) { model?.pauseLibraryScanning() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
