@@ -28,6 +28,8 @@ typedef struct Instance {
 typedef struct Stream {
     VkSwapchainKHR swapchain;
     uint64_t id, lastPresent, windowStart, lastRead, samplePeriod;
+    uint64_t capExpires;
+    int readingControl;
     unsigned cap, count;
     double samples[MAX_SAMPLES];
     uint64_t rawStart;
@@ -39,6 +41,7 @@ typedef struct Device {
     PFN_vkGetDeviceProcAddr next;
     PFN_vkDestroyDevice destroy;
     PFN_vkQueuePresentKHR present;
+    int pacing, recordFrames;
     Stream streams[MAX_STREAMS];
     struct Device *link;
 } Device;
@@ -97,7 +100,7 @@ static Stream *streamFor(Device *device, VkSwapchainKHR swapchain, uint64_t now)
     return available;
 }
 
-static unsigned readCap(const char *path, uint64_t streamID) {
+static unsigned readCap(const char *path, uint64_t streamID, uint64_t *expiry) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
     struct stat status;
@@ -111,7 +114,9 @@ static unsigned readCap(const char *path, uint64_t streamID) {
     if (fields != 4 || pid != (long)getpid() || id != streamID || cap < MIN_CAP || cap > MAX_CAP)
         return 0;
     uint64_t now = (uint64_t)time(NULL);
-    return expires > now && expires - now <= 10 ? cap : 0;
+    if (expires <= now || expires - now > 10) return 0;
+    *expiry = expires;
+    return cap;
 }
 
 static int compareSamples(const void *a, const void *b) {
@@ -137,6 +142,35 @@ static void createReportQueue(void) {
         !dlopen(library.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE)) return;
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     reportQueue = dispatch_queue_create("com.winlift.vulkan-telemetry", attr);
+}
+
+static void applyCap(Stream *stream, unsigned cap, uint64_t expiry) {
+    stream->capExpires = expiry;
+    if (stream->cap == cap) return;
+    stream->cap = cap;
+    stream->count = 0;
+    stream->windowStart = 0;
+}
+
+// A filesystem stall must not block vkQueuePresentKHR. A queued read owns
+// just the unique stream ID. The device or swapchain can disappear meanwhile.
+static void refreshControl(void *context) {
+    const uint64_t id = (uintptr_t)context;
+    const char *path = getenv("WINLIFT_FRAME_CONTROL");
+    uint64_t expiry = 0;
+    unsigned cap = path ? readCap(path, id, &expiry) : 0;
+    pthread_mutex_lock(&lock);
+    for (Device *device = devices; device; device = device->link) {
+        for (unsigned i = 0; i < MAX_STREAMS; i++) {
+            Stream *stream = &device->streams[i];
+            if (stream->id != id) continue;
+            stream->readingControl = 0;
+            applyCap(stream, cap, expiry);
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 static void writeReport(void *context) {
@@ -215,12 +249,12 @@ static void recordRaw(Stream *stream, uint64_t now, uint64_t interval, FrameRepo
     stream->rawCount = 0;
 }
 
-static void recordPresent(Stream *stream, uint64_t now, FrameReport *report) {
+static void recordPresent(Stream *stream, uint64_t now, FrameReport *report, int recordFrames) {
     uint64_t previous = stream->lastPresent;
     stream->lastPresent = now;
     if (!stream->windowStart) stream->windowStart = now;
     uint64_t interval = now > previous ? now - previous : 0;
-    if (getenv("WINLIFT_FRAME_RAW_PATH")) recordRaw(stream, now, previous ? interval : 0, report);
+    if (recordFrames) recordRaw(stream, now, previous ? interval : 0, report);
     if (previous && interval >= 500000 && interval <= second && stream->count < MAX_SAMPLES)
         stream->samples[stream->count++] = (double)interval / 1000000.0;
     if (now - stream->windowStart < stream->samplePeriod && stream->count < MAX_SAMPLES) return;
@@ -234,24 +268,19 @@ static void recordPresent(Stream *stream, uint64_t now, FrameReport *report) {
 
 static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR *info) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    const char *controlPath = getenv("WINLIFT_FRAME_CONTROL");
     pthread_mutex_lock(&lock);
     Device *device = deviceFor(queue);
     PFN_vkQueuePresentKHR next = device ? device->present : NULL;
     Stream *stream = info && info->swapchainCount == 1 ? streamFor(device, info->pSwapchains[0], now) : NULL;
     uint64_t streamID = stream ? stream->id : 0;
-    if (stream && controlPath && now - stream->lastRead >= second / 2) {
+    const int recordFrames = device && device->recordFrames;
+    if (stream && device->pacing && !stream->readingControl && now - stream->lastRead >= second / 2) {
         stream->lastRead = now;
-        pthread_mutex_unlock(&lock);
-        unsigned cap = readCap(controlPath, streamID);
-        pthread_mutex_lock(&lock);
-        if (stream->id != streamID) stream = NULL;
-        if (stream && cap != stream->cap) {
-            stream->cap = cap;
-            stream->count = 0;
-            stream->windowStart = 0;
-        }
+        stream->readingControl = 1;
+        dispatch_async_f(reportQueue, (void *)(uintptr_t)streamID, refreshControl);
     }
+    if (stream && stream->cap && (uint64_t)time(NULL) >= stream->capExpires)
+        applyCap(stream, 0, 0);
     uint64_t deadline = stream && stream->cap && stream->lastPresent
         ? stream->lastPresent + second / stream->cap : 0;
     pthread_mutex_unlock(&lock);
@@ -271,7 +300,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresen
         if (stream->id == streamID) {
             report.streamID = streamID;
             report.cap = stream->cap;
-            recordPresent(stream, now, &report);
+            recordPresent(stream, now, &report, recordFrames);
         }
         pthread_mutex_unlock(&lock);
         publishReport(&report);
@@ -345,6 +374,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,
     entry->next = link->pfnNextGetDeviceProcAddr;
     entry->destroy = (PFN_vkDestroyDevice)entry->next(*device, "vkDestroyDevice");
     entry->present = (PFN_vkQueuePresentKHR)entry->next(*device, "vkQueuePresentKHR");
+    // WinLift sets these options once per process before starting Wine.
+    pthread_once(&reportQueueOnce, createReportQueue);
+    entry->pacing = reportQueue && getenv("WINLIFT_FRAME_CONTROL");
+    entry->recordFrames = getenv("WINLIFT_FRAME_RAW_PATH") != NULL;
     pthread_mutex_lock(&lock);
     entry->link = devices;
     devices = entry;

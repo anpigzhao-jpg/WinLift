@@ -41,24 +41,84 @@ public enum RuntimeDiscovery {
         return directory
     }
 
-    public static var bundledWineURL: URL? {
-        #if os(macOS) && arch(arm64)
-        if #available(macOS 26.4, *),
-           supportsBundledWine(on: ProcessInfo.processInfo),
-           let url = Bundle.main.resourceURL?.appendingPathComponent("wine/bin/wine"),
-           FileManager.default.isExecutableFile(atPath: url.path) {
-            return url
+    // A Mach9 path confers access to Mach9-specific graphics and pacing rules.
+    // The Intel Wine fallback is intentionally treated as ordinary Wine.
+    struct PackagedEngine: Equatable {
+        let folder: String
+        let executable: URL
+        let revision: String
+        var legacy: Bool { folder == "WineLegacy" }
+        var name: String {
+            if legacy { return AppLanguage.text("内置 Wine 兼容版（Rosetta）", "Bundled Wine Compatibility (Rosetta)") }
+            return AppLanguage.text("内置 Wine（Mach9）", "Bundled Wine (Mach9)")
         }
-        #endif
-        return nil
     }
 
-    private static func supportsBundledWine(on system: ProcessInfo) -> Bool {
-        guard let minimum = Bundle.main.object(forInfoDictionaryKey: "WinLiftEngineMinimumOS") as? String else { return true }
-        let parts = minimum.split(separator: ".").compactMap { Int($0) }
-        guard (2...3).contains(parts.count) else { return false }
-        return system.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: parts[0], minorVersion: parts[1],
-                                                                     patchVersion: parts.count == 3 ? parts[2] : 0))
+    static func packagedEngines(resources: URL, info: [String: Any], system: OperatingSystemVersion,
+                                appleSilicon: Bool, executable: (String) -> Bool) -> [PackagedEngine] {
+        guard appleSilicon else { return [] }
+        let systemParts = [system.majorVersion, system.minorVersion, system.patchVersion]
+        let slots = [("wine", "WinLiftEngine", [26, 4, 0]), ("Wine26", "WinLiftEngine26", [26, 4, 0]),
+                     ("WineLegacy", "WinLiftLegacy", [11, 0, 0])]
+        var result: [PackagedEngine] = []
+        for (folder, key, floor) in slots {
+            if folder == "Wine26" && !result.isEmpty { continue }
+            // General Rosetta support is limited to macOS 27 and earlier.
+            if folder == "WineLegacy" && system.majorVersion >= 28 { continue }
+            guard let minimum = info[key + "MinimumOS"] as? String,
+                  let revision = info[key + "Revision"] as? String, !revision.isEmpty else { continue }
+            let parts = minimum.split(separator: ".", omittingEmptySubsequences: false)
+            guard (2...3).contains(parts.count),
+                  parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { continue }
+            var target = parts.compactMap { Int($0) }
+            guard target.count == parts.count else { continue }
+            if target.count == 2 { target.append(0) }
+            guard !systemParts.lexicographicallyPrecedes(floor), !systemParts.lexicographicallyPrecedes(target) else { continue }
+            let bin = resources.appendingPathComponent(folder).appendingPathComponent("bin")
+            let url = bin.appendingPathComponent("wine")
+            guard executable(url.path), executable(bin.appendingPathComponent("wineserver").path) else { continue }
+            result.append(PackagedEngine(folder: folder, executable: url, revision: revision))
+        }
+        return result
+    }
+
+    static let packaged: [PackagedEngine] = {
+        #if os(macOS) && arch(arm64)
+        guard let resources = Bundle.main.resourceURL else { return [] }
+        return packagedEngines(resources: resources, info: Bundle.main.infoDictionary ?? [:],
+                               system: ProcessInfo.processInfo.operatingSystemVersion, appleSilicon: true,
+                               executable: FileManager.default.isExecutableFile(atPath:))
+        #else
+        return []
+        #endif
+    }()
+
+    public static var bundledWineURL: URL? { packaged.first(where: { !$0.legacy })?.executable }
+
+    static func packagedEngine(for runtime: WineRuntime) -> PackagedEngine? {
+        guard runtime.kind == .wine else { return nil }
+        let path = runtime.executableURL.standardizedFileURL
+        return packaged.first { $0.executable.standardizedFileURL == path ||
+            $0.executable.resolvingSymlinksInPath() == path.resolvingSymlinksInPath() }
+    }
+
+    public static func isCompatibilityWine(_ runtime: WineRuntime) -> Bool {
+        packagedEngine(for: runtime)?.legacy == true
+    }
+
+    public static var compatibilityHint: String {
+        if bundledWineURL != nil {
+            if !packaged.contains(where: { $0.legacy }) {
+                return AppLanguage.text("当前系统可使用内置 Mach9。", "The bundled Mach9 engine is available.")
+            }
+            return AppLanguage.text("当前系统可使用内置 Mach9。兼容版 Wine 需要 Rosetta，不能使用 Mach9 的图形调度。",
+                                    "Mach9 is available. Compatibility Wine requires Rosetta and does not support Mach9 graphics controls.")
+        }
+        if packaged.contains(where: { $0.legacy }) {
+            return AppLanguage.text("当前系统使用兼容版 Wine，需要 Rosetta。若系统提示安装，请完成安装后重试。Mach9 图形选项不可用。",
+                                    "Compatibility Wine requires Rosetta. If prompted, install Rosetta and retry. Mach9 graphics controls are unavailable.")
+        }
+        return AppLanguage.text("当前系统没有可用的内置引擎。可选择已安装的 Wine。", "No bundled engine is available on this system. Select an installed Wine runtime.")
     }
 
     /// Only probes known locations. No subprocess or network request is used on
@@ -67,7 +127,7 @@ public enum RuntimeDiscovery {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var candidates: [(String, String)] = [
             (customPath ?? "", AppLanguage.text("自定义引擎", "Custom Engine")),
-            (bundledWineURL?.path ?? "", AppLanguage.text("内置 Wine（Mach9）", "Bundled Wine (Mach9)")),
+        ] + packaged.map { ($0.executable.path, $0.name) } + [
             ("/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine", "CrossOver"),
             ("\(home)/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine", "CrossOver"),
             ("/opt/homebrew/bin/wine", "Wine · Homebrew"),
@@ -91,6 +151,10 @@ public enum RuntimeDiscovery {
             let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
             guard FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
             let identity = url.resolvingSymlinksInPath().path
+            if Bundle.main.bundleURL.pathExtension == "app", let root = Bundle.main.resourceURL?.resolvingSymlinksInPath().path,
+               identity.hasPrefix(root + "/"), !packaged.contains(where: { $0.executable.resolvingSymlinksInPath().path == identity }) {
+                return nil
+            }
             guard resolved.insert(identity).inserted else { return nil }
             if identity.contains("/CrossOver.app/") || identity.contains("/CrossOver/") {
                 return WineRuntime(name: "CrossOver", executableURL: url, kind: .crossOver)

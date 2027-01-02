@@ -19,6 +19,7 @@ public struct WorkspaceSettings: Codable, Sendable {
     public var bottle: String = ""
     public var autoLaunch: Bool = true
     public var automaticGraphics: Bool?
+    public var steamAdaptiveDPI: Bool?
     public var libraryScanMode: LibraryScanMode?
     public var scanFolders: [String]?
     public var removedDiscoveries: Set<String>?

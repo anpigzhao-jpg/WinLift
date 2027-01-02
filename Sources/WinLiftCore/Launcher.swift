@@ -20,7 +20,10 @@ public enum LaunchEvent: Equatable, Sendable {
 public final class WineLauncher: @unchecked Sendable {
     private let store: LibraryStore
     private let lock = NSLock()
+    private let steamDisplayLock = NSLock()
     private var jobs: [UUID: LaunchJob] = [:]
+    private var otherWindowsLaunches: Set<UUID> = []
+    private var pendingSteamGame: [String: TimeInterval] = [:]
     private var runFolders: [UUID: URL] = [:]
 
     public init(root: URL = LibraryStore.defaultRoot) { store = LibraryStore(root: root) }
@@ -40,6 +43,7 @@ public final class WineLauncher: @unchecked Sendable {
         guard jobs[entry.id] == nil else { lock.unlock(); throw WinLiftError.alreadyRunning }
         let job = LaunchJob()
         jobs[entry.id] = job
+        if !entry.isSteamClient && !entry.isSteamInstaller { otherWindowsLaunches.insert(entry.id) }
         lock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -58,6 +62,7 @@ public final class WineLauncher: @unchecked Sendable {
                 defer { lock.unlock() }
                 guard jobs[entry.id] === job else { return false }
                 jobs.removeValue(forKey: entry.id)
+                otherWindowsLaunches.remove(entry.id)
                 return true
             }
             func complete(_ event: LaunchEvent) {
@@ -69,7 +74,8 @@ public final class WineLauncher: @unchecked Sendable {
                                                bottle: crossOverBottle, store: store, steamCompatibilityMode: steamCompatibilityMode)
                 let bundled = RuntimeDiscovery.isBundledWine(runtime)
                 let fontPack = WineFontPack.bundled
-                let automatic = bundled && ((try? store.loadSettings().automaticGraphics) ?? true)
+                let settings = try? store.loadSettings()
+                let automatic = bundled && (settings?.automaticGraphics ?? true)
                 let graphics = GraphicsPlan.resolve(entry, enabled: automatic)
                 if entry.steamGame != nil,
                    (try? MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: nil)) != nil {
@@ -84,14 +90,22 @@ public final class WineLauncher: @unchecked Sendable {
                     emit(AppLanguage.text("正在初始化独立 Wine 容器…\n", "Initializing a separate Wine bottle…\n"))
                     try FileManager.default.createDirectory(at: plan.prefix!, withIntermediateDirectories: true)
                     try store.prepareNewWineProfile(in: plan.prefix!)
-                    if bundled { try? fontPack?.stageFonts(in: plan.prefix!) }
+                    if bundled || RuntimeDiscovery.isCompatibilityWine(runtime) { try? fontPack?.stageFonts(in: plan.prefix!) }
                     let code = try run(executable: preparation.executable, arguments: preparation.arguments,
                                        plan: plan, job: job, diagnostics: archive, output: forward)
                     guard code == 0 else { throw WinLiftError.processFailed(AppLanguage.text("容器初始化", "Wine bottle initialization"), code) }
-                    try Data().write(to: plan.prefix!.appendingPathComponent(".winlift-ready"), options: .atomic)
+                    let family = RuntimeDiscovery.packagedEngine(for: runtime).map { $0.legacy ? "wine-x64" : "mach9" } ?? ""
+                    let marker = plan.prefix!.appendingPathComponent(".winlift-ready")
+                    try Data(family.utf8).write(to: marker, options: .atomic)
+                    if !family.isEmpty { WineRegistryWrite.shared.remember(marker) }
                 }
                 try job.checkCancellation()
                 if let prefix = plan.prefix { try store.organizeWineProfile(in: prefix) }
+                let adaptiveSteamDPI = bundled ? settings?.steamAdaptiveDPI : nil
+                if let adaptiveSteamDPI, !entry.isSteamInstaller {
+                    prepareSteamDisplay(entry: entry, runtime: runtime, plan: plan, adaptive: adaptiveSteamDPI, log: emit)
+                    try job.checkCancellation()
+                }
                 if let prefix = plan.prefix, let fontPack {
                     do {
                         let installed = try fontPack.install(in: prefix) { arguments in
@@ -108,15 +122,19 @@ public final class WineLauncher: @unchecked Sendable {
                 }
                 var adaptive: AdaptiveSession?
                 let isSteam = URL(fileURLWithPath: entry.executablePath).lastPathComponent.lowercased() == "steam.exe"
+                let config = PerformanceConfiguration(entry: entry)
+                let layer = RuntimeDiscovery.adaptiveLayer(for: runtime)
+                let fontClarity = layer.flatMap { _ in AdaptiveFontClarity(entry: entry, runtime: runtime, store: store, graphics: graphics) }
                 if graphics.mayPresentWithVulkan, !isSteam, entry.steamGame == nil,
-                   (entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true), let onPerformance,
-                   let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
+                   config.adaptive || config.settings.vulkanTiming || fontClarity != nil,
+                   onPerformance != nil || fontClarity != nil, let layer {
                     do {
                         adaptive = try AdaptiveSession(entry: entry, runtime: runtime, layer: layer,
                                                        root: store.root,
-                                                       monitoringOnly: entry.adaptivePerformance != true) { sample in
+                                                       monitoringOnly: !config.adaptive, fontClarity: fontClarity,
+                                                       onFontClarity: { sharpen in emit(AdaptiveFontClarity.notice(sharpen: sharpen)) }) { sample in
                             archive?.record(sample)
-                            onPerformance(sample)
+                            onPerformance?(sample)
                         }
                     } catch {
                         emit(AppLanguage.text("无法初始化自动调度：\(error.localizedDescription)\n", "Could not initialize adaptive pacing (\(error.localizedDescription)).\n"))
@@ -132,12 +150,17 @@ public final class WineLauncher: @unchecked Sendable {
                 } else if runtime.kind == .gamePortingToolkit {
                     emit("Game Porting Toolkit · D3DMetal\n")
                 }
+                if fontClarity?.sharpen == true {
+                    emit(AppLanguage.text("字体清晰度 · 已增强小字号笔画对比度。\n", "Text clarity · Small-text contrast is enhanced.\n"))
+                }
                 if steamCompatibilityMode {
                     emit(AppLanguage.text("Steam · 使用软件渲染客户端界面。\n", "Steam · Using software rendering for the client interface.\n"))
                 }
                 emit(AppLanguage.text("启动 \(entry.name)\n", "Launching \(entry.name)\n"))
                 let steamBootstrap = entry.isSteamClient ? SteamBootstrapLog(in: plan.workingDirectory) : nil
-                let code = try run(executable: runtime.executableURL, arguments: plan.arguments,
+                let arguments = entry.steamGame != nil && adaptiveSteamDPI == true
+                    ? Array(plan.arguments.prefix(1)) + ["-silent"] + plan.arguments.dropFirst() : plan.arguments
+                let code = try run(executable: runtime.executableURL, arguments: arguments,
                                    plan: plan, job: job, environment: session?.launchEnvironment(environment) ?? environment,
                                    diagnostics: archive, output: { chunk in session?.consume(chunk); forward(chunk) },
                                    started: { pid in
@@ -186,8 +209,12 @@ public final class WineLauncher: @unchecked Sendable {
     private func requestSteamWindow(entry: AppEntry, runtime: WineRuntime) throws {
         let plan = try LaunchPlan.make(entry: entry, runtime: runtime, bottle: nil, store: store,
                                        showSteamWindow: true)
+        let archive = try? store.startDiagnosticRun(for: entry, runtime: runtime)
         var environment = plan.environment
         if RuntimeDiscovery.isBundledWine(runtime), let prefix = plan.prefix {
+            if let adaptive = try? store.loadSettings().steamAdaptiveDPI {
+                prepareSteamDisplay(entry: entry, runtime: runtime, plan: plan, adaptive: adaptive) { archive?.record($0) }
+            }
             let graphics = GraphicsPlan.resolve(entry, enabled: false)
             environment = try gameEnvironment(environment, entry: entry, runtime: runtime, prefix: prefix, graphics: graphics)
         }
@@ -199,7 +226,6 @@ public final class WineLauncher: @unchecked Sendable {
         request.arguments = plan.arguments
         request.currentDirectoryURL = plan.workingDirectory
         request.environment = environment
-        let archive = try? store.startDiagnosticRun(for: entry, runtime: runtime)
         archive?.record(AppLanguage.text("请求显示 Steam 窗口。\n", "Requested the Steam window.\n"))
         let pump = try OutputPump { archive?.record($0) }
         request.standardOutput = pump.pipe.fileHandleForWriting
@@ -220,6 +246,58 @@ public final class WineLauncher: @unchecked Sendable {
             if request.terminationStatus != 0 && !bootstrap.isUpdateRestart(exitCode: request.terminationStatus) {
                 throw WinLiftError.processFailed(AppLanguage.text("显示 Steam 窗口", "Opening the Steam window"), request.terminationStatus)
             }
+        }
+    }
+
+    private func prepareSteamDisplay(entry: AppEntry, runtime: WineRuntime, plan: LaunchPlan, adaptive: Bool,
+                                     log: @escaping @Sendable (String) -> Void) {
+        guard let prefix = plan.prefix, store.isBottleReady(prefix) else { return }
+        if entry.isSteamClient || entry.steamGame != nil {
+            updateSteamDisplay(steam: URL(fileURLWithPath: entry.executablePath), runtime: runtime, plan: plan,
+                               foreground: adaptive && entry.isSteamClient, launchingGame: entry.steamGame != nil,
+                               resumeInBackground: nil, log: log)
+            return
+        }
+        guard adaptive, let entries = try? store.load() else { return }
+        for client in entries where client.isSteamClient {
+            guard let steamPlan = try? LaunchPlan.make(entry: client, runtime: runtime, bottle: nil, store: store, showSteamWindow: true),
+                  let steamPrefix = steamPlan.prefix else { continue }
+            let steam = URL(fileURLWithPath: client.executablePath)
+            let resumeSteam = { [self] in
+                let graphics = GraphicsPlan.resolve(client, enabled: false)
+                return (try? gameEnvironment(steamPlan.environment, entry: client, runtime: runtime,
+                                             prefix: steamPrefix, graphics: graphics)) ?? steamPlan.environment
+            }
+            if steamPrefix.resolvingSymlinksInPath() == prefix.resolvingSymlinksInPath() {
+                updateSteamDisplay(steam: steam, runtime: runtime, plan: steamPlan, foreground: false,
+                                   launchingGame: true, resumeInBackground: resumeSteam, log: log)
+            } else {
+                DispatchQueue.global(qos: .utility).async { [self] in
+                    updateSteamDisplay(steam: steam, runtime: runtime, plan: steamPlan, foreground: false,
+                                       launchingGame: false, resumeInBackground: resumeSteam, log: log)
+                }
+            }
+        }
+    }
+
+    private func updateSteamDisplay(steam: URL, runtime: WineRuntime, plan: LaunchPlan, foreground: Bool,
+                                    launchingGame: Bool, resumeInBackground: (() -> [String: String])?, log: (String) -> Void) {
+        guard let prefix = plan.prefix else { return }
+        steamDisplayLock.lock()
+        defer { steamDisplayLock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let key = prefix.resolvingSymlinksInPath().path
+        pendingSteamGame = pendingSteamGame.filter { $0.value > now }
+        if launchingGame { pendingSteamGame[key] = now + 45 }
+        lock.lock()
+        let launchingOtherApp = !otherWindowsLaunches.isEmpty
+        lock.unlock()
+        let display: SteamDisplay = foreground && !launchingOtherApp && pendingSteamGame[key] == nil ? .retina : .standard
+        do {
+            try display.apply(steam: steam, runtime: runtime, plan: plan, resumeInBackground: resumeInBackground, log: log)
+        } catch {
+            log(AppLanguage.text("Steam 显示切换暂缓。\(error.localizedDescription)\n",
+                                 "Steam display change deferred. \(error.localizedDescription)\n"))
         }
     }
 
@@ -352,21 +430,44 @@ struct SteamBootstrapLog {
         let tail = length - min(length, 64 * 1024)
         guard (try? handle.seek(toOffset: max(offset, tail))) != nil,
               let data = try? handle.read(upToCount: 64 * 1024) else { return false }
-        return String(decoding: data, as: UTF8.self).contains("] Update complete, launching Steam...")
+        let log = String(decoding: data, as: UTF8.self)
+        return log.contains("] Update complete, launching Steam...") || log.contains("] 更新完成，正在启动 Steam...")
     }
 }
 
 /// A testable argument array is also the injection boundary: never construct a
 /// shell string from a dropped file path or a CrossOver bottle name.
-struct LaunchPlan {
+struct LaunchPlan: Sendable {
     static let steamLibraryURL = "steam://open/library"
 
-    struct Preparation { let executable: URL; let arguments: [String] }
+    struct Preparation: Sendable { let executable: URL; let arguments: [String] }
     let arguments: [String]
     let workingDirectory: URL
     let environment: [String: String]
     let prefix: URL?
     let preparation: Preparation?
+
+    // A different Wine architecture may overwrite an existing prefix before
+    // the game even starts. Check its family before any Wine process runs.
+    static func checkBottle(_ prefix: URL, legacy: Bool) throws {
+        let marker = try? String(contentsOf: prefix.appendingPathComponent(".winlift-ready"), encoding: .utf8)
+        let existingLegacy: Bool
+        switch marker {
+        case "wine-x64": existingLegacy = true
+        case "mach9": existingLegacy = false
+        default:
+            let library = prefix.appendingPathComponent("drive_c/windows/system32/ntdll.dll")
+            guard let image = try? PEInspector.inspectImage(library, allowLibrary: true), image.isDLL else { return }
+            existingLegacy = image.architecture != .arm64
+        }
+        guard existingLegacy == legacy else {
+            throw WinLiftError.runtimeUnavailable(existingLegacy
+                ? AppLanguage.text("此程序使用 Intel 版 Wine 环境。请选择兼容版 Wine，保留原来的存档和设置。",
+                                   "This app uses an Intel Wine bottle. Select compatibility Wine to keep its saves and settings.")
+                : AppLanguage.text("此程序使用 Mach9 环境。请在支持 Mach9 的系统中使用原引擎，避免改写存档和设置。",
+                                   "This app uses a Mach9 bottle. Use Mach9 on a supported system to protect its saves and settings."))
+        }
+    }
 
     static func make(entry: AppEntry, runtime: WineRuntime, bottle: String?, store: LibraryStore,
                      availableBottles: [String]? = nil, showSteamWindow: Bool = false,
@@ -428,6 +529,15 @@ struct LaunchPlan {
         }
         let prefix = toolkit ? store.toolkitBottle(for: entry) : installedPrefix ?? store.bottleURL(for: entry.id, name: entry.name)
         environment["WINEPREFIX"] = prefix.path
+        let packaged = RuntimeDiscovery.packagedEngine(for: runtime)
+        if let packaged {
+            try checkBottle(prefix, legacy: packaged.legacy)
+            // A different system Wine may have exported these in the login shell.
+            for key in ["WINELOADER", "WINEDLLPATH", "WINE_COMPATDB_FILE", "WINE_COMPATDB"] {
+                environment.removeValue(forKey: key)
+            }
+            environment["WINESERVER"] = packaged.executable.deletingLastPathComponent().appendingPathComponent("wineserver").path
+        }
         if toolkit {
             environment.removeValue(forKey: "WINE_COMPATDB")
             environment.removeValue(forKey: "WINE_COMPATDB_FILE")
@@ -435,9 +545,12 @@ struct LaunchPlan {
         }
         // Disable Wine diagnostic tracing, not application rendering or safety checks.
         environment["WINEDEBUG"] = "-all"
-        let ready = store.isBottleReady(prefix)
+        let ready = store.isBottleReady(prefix) || (packaged != nil &&
+            WineRegistryWrite.shared.awaitingFlush(prefix.appendingPathComponent(".winlift-ready")))
         let wineboot = runtime.executableURL.deletingLastPathComponent().appendingPathComponent("wineboot")
-        let preparation: Preparation? = ready ? nil : (
+        let preparation: Preparation? = ready ? nil : packaged != nil
+            ? Preparation(executable: runtime.executableURL, arguments: ["wineboot.exe", "--init"])
+            : (
             FileManager.default.isExecutableFile(atPath: wineboot.path)
                 ? Preparation(executable: wineboot, arguments: ["--init"])
                 : Preparation(executable: runtime.executableURL, arguments: ["wineboot", "--init"]))
@@ -496,6 +609,9 @@ final class OutputPump: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.winlift.output", qos: .utility)
     private let source: DispatchSourceRead
     private var active = true
+    // Only the serial drain queue touches this storage. A busy child should
+    // spend as little time as possible blocked on a full stdout pipe.
+    private var scratch = [UInt8](repeating: 0, count: 64 * 1024)
     private let output: @Sendable (Data) -> Void
 
     init(output: @escaping @Sendable (Data) -> Void) throws {
@@ -516,13 +632,25 @@ final class OutputPump: @unchecked Sendable {
 
     private func drain() {
         guard active else { return }
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        for _ in 0..<32 {
-            let count = read(descriptor, &buffer, buffer.count)
-            if count > 0 { output(Data(buffer.prefix(count))) }
-            else if count == 0 { finish(); return }
-            else if errno == EAGAIN || errno == EWOULDBLOCK { return }
-            else if errno != EINTR { finish(); return }
+        var consumed = 0
+        // Bound a dispatch to 256 KiB as before. Coalesce tiny writes and
+        // archive every byte before cancelling a pipe that reached EOF.
+        while consumed < 256 * 1024 {
+            var used = 0
+            var end = false
+            scratch.withUnsafeMutableBytes { buffer in
+                while used < buffer.count {
+                    let count = read(descriptor, buffer.baseAddress!.advanced(by: used), buffer.count - used)
+                    if count > 0 { used += count; continue }
+                    if count < 0 && errno == EINTR { continue }
+                    end = count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)
+                    break
+                }
+                if used > 0 { output(Data(bytes: buffer.baseAddress!, count: used)) }
+            }
+            if end { finish(); return }
+            if used < scratch.count { return }
+            consumed += used
         }
     }
 

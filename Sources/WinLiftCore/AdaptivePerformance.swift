@@ -25,8 +25,16 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
     private var misses = 0
     private var stopped = false
 
+    public static func shouldStart(for entry: AppEntry, store: LibraryStore) -> Bool {
+        let config = PerformanceConfiguration(entry: entry)
+        if config.adaptive || config.settings.vulkanTiming { return true }
+        guard config.settings.adaptiveFontClarity == true, ProcessInfo.processInfo.environment["FREETYPE_PROPERTIES"] == nil else { return false }
+        return GraphicsPlan.resolve(entry, enabled: (try? store.loadSettings().automaticGraphics) ?? true).mayPresentWithVulkan
+    }
+
     public init(entry: AppEntry, runtime: WineRuntime, store: LibraryStore,
                 onExit: @escaping @Sendable () -> Void,
+                onFontClarity: @escaping @Sendable (String) -> Void = { _ in },
                 report: @escaping @Sendable (PerformanceSnapshot) -> Void) throws {
         guard entry.steamGame != nil, let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) else {
             throw WinLiftError.runtimeUnavailable(AppLanguage.text("Steam 帧时间监测需要内置 Vulkan 调度模块。", "Steam frame timing requires the bundled Vulkan pacing layer."))
@@ -35,6 +43,8 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
         self.store = store
         self.onExit = onExit
         let settings = PerformanceConfiguration(entry: entry)
+        let graphics = GraphicsPlan.resolve(entry, enabled: (try? store.loadSettings().automaticGraphics) ?? true)
+        let fontClarity = AdaptiveFontClarity(entry: entry, runtime: runtime, store: store, graphics: graphics)
         pollingSeconds = settings.adaptive && !settings.lowLatency ? settings.settings.pacingIntensity.sampleSeconds : 1
         live = store.liveFrameURL(for: entry.id)
         let location = live
@@ -42,7 +52,8 @@ public final class SteamAdaptiveMonitor: @unchecked Sendable {
         do {
             session = try AdaptiveSession(entry: entry, runtime: runtime, layer: layer, root: store.root,
                                           monitoringOnly: entry.adaptivePerformance != true,
-                                          controlPath: store.liveControlURL(for: entry.id), report: report)
+                                          controlPath: store.liveControlURL(for: entry.id), fontClarity: fontClarity,
+                                          onFontClarity: { onFontClarity(AdaptiveFontClarity.notice(sharpen: $0)) }, report: report)
             handle = try FileHandle(forReadingFrom: location)
         } catch {
             try? FileManager.default.removeItem(at: location)
@@ -86,6 +97,43 @@ struct FrameStream: Hashable {
     let id: UInt64
 }
 
+// stdout also carries arbitrary application logs. Only collect short lines
+// beginning with the protocol marker, including when it spans pipe reads.
+struct FrameSampleReader {
+    private static let marker = Array("WINLIFT_FRAME_V1 ".utf8)
+    private var line = [UInt8]()
+    private var skipping = false
+
+    mutating func read(_ chunk: String) -> [PresentSample] {
+        var samples = [PresentSample]()
+        var bytes = chunk.utf8[...]
+        while !bytes.isEmpty {
+            let newline = bytes.firstIndex(of: 10)
+            let fragment = bytes[..<(newline ?? bytes.endIndex)]
+            if !skipping {
+                let prefix = Self.marker.dropFirst(line.count)
+                if line.count + fragment.count > 256 ||
+                    !fragment.prefix(prefix.count).elementsEqual(prefix.prefix(fragment.count)) {
+                    skipping = true
+                } else {
+                    line.append(contentsOf: fragment)
+                }
+            }
+            guard let newline else { break }
+            if !skipping && line.count >= Self.marker.count {
+                if line.last == 13 { line.removeLast() }
+                if let sample = PresentSample(line: String(decoding: line, as: UTF8.self)[...]) {
+                    samples.append(sample)
+                }
+            }
+            line.removeAll(keepingCapacity: true)
+            skipping = false
+            bytes = bytes[bytes.index(after: newline)...]
+        }
+        return samples
+    }
+}
+
 struct PresentSample {
     let stream: FrameStream
     let count: Int
@@ -94,7 +142,8 @@ struct PresentSample {
     let cap: Int
 
     init?(line: Substring) {
-        let fields = line.split(separator: " ")
+        guard line.hasPrefix("WINLIFT_FRAME_V1 ") else { return nil }
+        let fields = line.split(separator: " ", maxSplits: 7)
         guard fields.count == 7, fields[0] == "WINLIFT_FRAME_V1",
               let pid = Int(fields[1]), pid > 0,
               let id = UInt64(fields[2]), id > 0,
@@ -287,10 +336,12 @@ final class AdaptiveSession: @unchecked Sendable {
     private let monitoringPhase: PerformanceSnapshot.Phase
     private let profileURL: URL
     private let report: @Sendable (PerformanceSnapshot) -> Void
+    private let onFontClarity: @Sendable (Bool) -> Void
     private let settings: GameSettings
+    private var fontClarity: AdaptiveFontClarity?
     private var profile: Profile
     private var controller: PacingController
-    private var partial = ""
+    private var reader = FrameSampleReader()
     private var stream: FrameStream?
     private var candidate: FrameStream?
     private var candidateCount = 0
@@ -302,9 +353,13 @@ final class AdaptiveSession: @unchecked Sendable {
 
     init(entry: AppEntry, runtime: WineRuntime, layer: URL, root: URL,
          monitoringOnly: Bool = false, controlPath: URL? = nil,
+         fontClarity: AdaptiveFontClarity? = nil,
+         onFontClarity: @escaping @Sendable (Bool) -> Void = { _ in },
          report: @escaping @Sendable (PerformanceSnapshot) -> Void) throws {
         self.layer = layer
         self.report = report
+        self.fontClarity = fontClarity
+        self.onFontClarity = onFontClarity
         settings = entry.gameSettings ?? GameSettings()
         let folder = LibraryStore(root: root).configurationDirectory.appendingPathComponent("Performance", isDirectory: true)
         monitoringPhase = entry.lowInputLatency == true ? .lowLatency : .monitoring
@@ -351,12 +406,7 @@ final class AdaptiveSession: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped else { return }
-        partial += chunk
-        let lines = partial.split(separator: "\n", omittingEmptySubsequences: false)
-        for line in lines.dropLast() {
-            if let sample = PresentSample(line: line) { process(sample) }
-        }
-        partial = String(lines.last?.suffix(256) ?? "")
+        for sample in reader.read(chunk) { process(sample) }
     }
 
     func finish() {
@@ -381,6 +431,8 @@ final class AdaptiveSession: @unchecked Sendable {
         }
         let idle = now - lastSample >= 4
         lastSample = now
+        if changedStream || idle { fontClarity?.resetWindow() }
+        if let sharpen = fontClarity?.ingest(sample) { onFontClarity(sharpen) }
         guard let control else {
             report(PerformanceSnapshot(framesPerSecond: 1000 / sample.mean, p95Milliseconds: sample.p95,
                                        frameLimit: nil, phase: monitoringPhase))

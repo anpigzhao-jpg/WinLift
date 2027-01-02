@@ -256,26 +256,38 @@ public enum MetalBenchmark {
         _ = try run(tool, ["collect", "--start", epochStart, "--end", epochEnd, "--json", scratch.path])
         let traces = try FileManager.default.contentsOfDirectory(at: scratch, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "atrc" }
+        let expectedSeconds = floor(end.timeIntervalSince1970) - ceil(start.timeIntervalSince1970)
         var best: BenchmarkMetrics?
         for trace in traces.sorted(by: { $0.path < $1.path }) {
             try Task.checkCancellation()
             let bytes = try run(tool, ["overview", "--json", "--predicate", "pid == \(pid)", trace.path])
-            if let metrics = try parse(bytes, expectedPID: pid), metrics.frameCount > (best?.frameCount ?? 0) {
+            if let metrics = try parse(bytes, expectedPID: pid, expectedSeconds: expectedSeconds),
+               metrics.frameCount > (best?.frameCount ?? 0) {
                 best = metrics
             }
         }
         guard let best, best.frameCount >= 30, best.fps > 0 else {
-            throw WinLiftError.runtimeUnavailable(AppLanguage.text("这段时间没有足够的 Metal 帧。请保持游戏画面活动后重录。", "Too few Metal frames were captured. Keep the game active and record again."))
+            throw WinLiftError.runtimeUnavailable(AppLanguage.text("有效画面不足。请等加载结束，保持游戏在前台再录一次。", "Insufficient frame coverage. Let loading finish and keep the game in front while recording."))
         }
         return best
     }
 
-    static func parse(_ bytes: Data, expectedPID: Int32) throws -> BenchmarkMetrics? {
+    static func parse(_ bytes: Data, expectedPID: Int32, expectedSeconds: Double? = nil) throws -> BenchmarkMetrics? {
         let json = try JSONSerialization.jsonObject(with: bytes)
         let processes = (json as? [[String: Any]]) ?? (json as? [String: Any]).map { [$0] } ?? []
         let layers = processes.filter { ($0["PID"] as? Int32) == expectedPID }
             .flatMap { $0["Layers"] as? [[String: Any]] ?? [] }
-        return layers.compactMap(metrics(for:)).max(by: { $0.frameCount < $1.frameCount })
+        return layers.compactMap { layer -> BenchmarkMetrics? in
+            guard let metrics = metrics(for: layer) else { return nil }
+            // Metal can report a short, fast burst followed by a paused window.
+            // Do not rank that burst against a full run.
+            if let expectedSeconds {
+                let total = layer["Total Session Stats"] as? [String: Any]
+                let active = total?["Time Active (sec)"] as? Double ?? Double(metrics.frameCount) / metrics.fps
+                guard expectedSeconds > 0, active >= expectedSeconds * 0.8 else { return nil }
+            }
+            return metrics
+        }.max(by: { $0.frameCount < $1.frameCount })
     }
 
     private static func metrics(for layer: [String: Any]) -> BenchmarkMetrics? {

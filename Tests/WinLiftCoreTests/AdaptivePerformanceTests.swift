@@ -2,6 +2,23 @@ import XCTest
 @testable import WinLiftCore
 
 final class AdaptivePerformanceTests: XCTestCase {
+    func testFrameReaderAcceptsEverySplitAndIgnoresUnrelatedLogs() {
+        let row = "WINLIFT_FRAME_V1 123 9 60 16500 17500 60\r\n"
+        for index in 0...row.count {
+            var reader = FrameSampleReader()
+            let first = reader.read("中文日志\n" + row.prefix(index))
+            let second = reader.read(String(row.dropFirst(index)))
+            let samples = first + second
+            XCTAssertEqual(samples.count, 1)
+            XCTAssertEqual(samples.first?.stream.pid, 123)
+            XCTAssertEqual(samples.first?.p95, 17.5)
+        }
+        var reader = FrameSampleReader()
+        XCTAssertTrue(reader.read("WINLIFT_FRAME_V1 " + String(repeating: "x", count: 131072)).isEmpty)
+        XCTAssertTrue(reader.read(row + "other text" + row).isEmpty)
+        XCTAssertEqual(reader.read(row + row).count, 2)
+    }
+
     func testStableFramesKeepOriginalPacing() {
         var controller = PacingController()
         feed(&controller, mean: 16_667, p95: 17_200, cap: 0, times: 30)
@@ -87,6 +104,46 @@ final class AdaptivePerformanceTests: XCTestCase {
         let restored = try JSONDecoder().decode(GameSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
         XCTAssertNil(restored.frameRateTarget)
         XCTAssertEqual(restored.pacingIntensity, .standard)
+        XCTAssertNil(restored.adaptiveFontClarity)
+    }
+
+    func testFontClarityLearnsOnlyFromSustainedHeadroomAndRollsBackForSlowFrames() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = LibraryStore(root: folder)
+        let runtime = WineRuntime(name: "Test", executableURL: URL(fileURLWithPath: "/fixture/wine"), kind: .wine)
+        var app = AppEntry(name: "Test", executablePath: "/fixture/Game.exe", architecture: .x64)
+        let graphics = GraphicsPlan(backend: .vulkan, source: .manual)
+        XCTAssertNil(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: graphics))
+        var settings = GameSettings()
+        settings.adaptiveFontClarity = true
+        app.gameSettings = settings
+        let atTarget = try XCTUnwrap(PresentSample(line: "WINLIFT_FRAME_V1 33 17 60 16667 16667 60"))
+        let fast = try XCTUnwrap(PresentSample(line: "WINLIFT_FRAME_V1 33 17 100 10000 13400 0"))
+        let stutter = try XCTUnwrap(PresentSample(line: "WINLIFT_FRAME_V1 33 17 100 10000 25000 0"))
+        let now = Date(timeIntervalSince1970: 100)
+        var policy = try XCTUnwrap(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: graphics))
+        for _ in 0..<40 { XCTAssertNil(policy.ingest(atTarget, now: now)) }
+        for _ in 0..<18 { XCTAssertNil(policy.ingest(fast, now: now)) }
+        policy.resetWindow()
+        for _ in 0..<23 { XCTAssertNil(policy.ingest(fast, now: now)) }
+        XCTAssertEqual(policy.ingest(fast, now: now), true)
+        var nextRun = try XCTUnwrap(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: graphics))
+        XCTAssertTrue(nextRun.sharpen)
+        for _ in 0..<9 { XCTAssertNil(nextRun.ingest(stutter, now: now)) }
+        XCTAssertEqual(nextRun.ingest(stutter, now: now), false)
+        var restored = try XCTUnwrap(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: graphics))
+        XCTAssertFalse(restored.sharpen)
+        for _ in 0..<30 { XCTAssertNil(restored.ingest(fast, now: now.addingTimeInterval(60))) }
+        for _ in 0..<19 { XCTAssertNil(restored.ingest(fast, now: now.addingTimeInterval(43_201))) }
+        XCTAssertEqual(restored.ingest(fast, now: now.addingTimeInterval(43_201)), true)
+        var otherApp = app
+        otherApp.id = UUID()
+        XCTAssertEqual(AdaptiveFontClarity(entry: otherApp, runtime: runtime, store: store, graphics: graphics)?.sharpen, false)
+        app.gameSettings?.minimumFPS = 120
+        XCTAssertEqual(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: graphics)?.sharpen, false)
+        let noVulkan = GraphicsPlan(backend: .direct3D11, source: .manual)
+        XCTAssertNil(AdaptiveFontClarity(entry: app, runtime: runtime, store: store, graphics: noVulkan))
     }
 
     func testLowLatencyReportsFramesWithoutWritingPacingControlOrProfile() throws {

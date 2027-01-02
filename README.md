@@ -18,8 +18,9 @@
 
 | Feature | Requirements |
 | --- | --- |
-| WinLift launcher | macOS 13 or later. The default build targets Apple silicon. |
-| Bundled Mach9 | Apple silicon, macOS 26.4 or later, and a signed Mach9 Wine build. |
+| WinLift launcher | Targets macOS 11 and later on Apple silicon. Hardware must support the installed OS. |
+| Bundled Mach9 | Apple silicon and signed Mach9 Wine. Mach9 0.4.0 requires macOS 26.4 or later. The 0.8.0 build requires macOS 27 or later. |
+| Compatibility Wine | The multi-engine package includes Wine Stable for macOS 11–15 and 26.0–26.3. [Rosetta](https://support.apple.com/en-us/102527) is required. Mach9 graphics profiles are unavailable in this mode. |
 | Vulkan frame pacing and recording | Build with Mach9 and Vulkan-Headers. |
 | Metal benchmarks | `/usr/bin/metalperftrace` is present on the system. |
 | External Wine or CrossOver | Select an installed engine in Run Settings. Per-game Mach9 profiles and Steam import use the bundled engine. |
@@ -28,7 +29,7 @@ Mach9 routes DX9 through mtld3d, DX10/11 through DXMT, and DX12 through vkd3d-pr
 
 ### Install on a Mac
 
-Use the arm64 DMG built with Mach9 on an Apple silicon Mac with macOS 26.4 or later.
+The multi-engine arm64 build selects a compatible runtime on the target Mac. Use the same engine family when reopening an existing Wine bottle. WinLift checks the bottle before switching between Mach9 and Intel Wine.
 
 1. Open `WinLift-v<version>-macos-arm64.dmg` in Finder.
 2. Drag the entire **WinLift** folder to **Applications** in the disk image window.
@@ -42,7 +43,7 @@ Locally built disk images use ad hoc app signing by default. For distribution, u
 
 ### Windows fonts
 
-The Mach9 build includes Simplified and Traditional Chinese sans-serif and serif fonts, Kai and FangSong fonts, and Latin fonts compatible with Segoe UI, Arial, Times New Roman, Courier New, Calibri and Cambria. WinLift installs the pack and font fallback rules into each Wine bottle when it starts a Windows program. Relaunch a program to pick up the new fonts.
+The Mach9 build includes Simplified and Traditional Chinese sans-serif and serif fonts, Kai and FangSong fonts, Latin fonts compatible with Segoe UI, Arial, Times New Roman, Courier New, Calibri and Cambria, and Japanese and Korean fallback fonts. When a Windows program starts, WinLift checks its Wine bottle and repairs missing font files, registrations and fallback rules for GDI and DirectWrite. GDI can fall back to Chinese text for missing characters in symbol families including Marlett, Symbol, Webdings and Wingdings. Existing icons keep their original glyphs. Relaunch a program to pick up the new fonts. [Graphics and font tests](Validation/WindowsGraphicsTest/README.md)
 
 The included fonts are redistributable alternatives. Wine can use an original font already present in a bottle's `drive_c/windows/Fonts` directory. The bundled font license files are in `WinLift.app/Contents/Resources/WindowsFonts`, and the build pins the [upstream files and checksums](Resources/WindowsFonts/sources.tsv).
 
@@ -62,7 +63,7 @@ A clean checkout builds the launcher. To bundle Mach9 and the Vulkan pacing laye
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-The script also picks up `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/Vulkan-Headers-1.4.321/include` automatically. For a macOS 27 build, use `--wine-runtime` with the extracted Mach9 0.8.0 runtime. WinLift checks the bundled loader's minimum macOS version before offering it in Run Settings. Output defaults to `dist`, with an override available through `--output-dir`. Pass `--dmg` to generate the drag-to-install image alongside the app and ZIP. `Build.command` also generates a DMG. Use `--skip-tests` for a local build if XCTest is unavailable. [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
+For the multi-engine build, place Mach9 under `BuildInputs/winlift-mach9-v0.4.0/wine` and `BuildInputs/winlift-mach9-v0.8.0/wine`. Put Vulkan-Headers in `BuildInputs/Vulkan-Headers-1.4.321/include`. Run `bash scripts/fetch-compatibility-wine.sh` to download and verify [Wine Stable 11.0_1](https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.0_1), then run `bash scripts/build-macos.sh --arch arm64`. The script includes the available engines regardless of the build host. Passing `--wine-runtime` selects a single Mach9 tree. Check the included engines in the build log. Add `--dmg` for a disk image and `--output-dir` for a separate output folder. [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
 
 ### First run
 
@@ -78,7 +79,9 @@ With Vulkan Adaptive Pacing enabled, choose a Minimum FPS Target and Pacing Inte
 
 With bundled Mach9, **Run Settings → Apple Silicon Graphics** can auto-select a backend for each game. WinLift checks the launch arguments entered in WinLift and then the Windows executable's graphics imports. Games with unclear or conflicting information use the engine defaults. A game's manual setting in **Performance** takes priority. Diagnostics records the selected profile and the information used on launch.
 
-For lower queue latency with bundled DX12, select **Up to 1 Frame** under **DX12 Queue**. **Up to 2 Frames** gives the GPU more room when a scene is busy. Vulkan telemetry runs on a background queue, including when recording raw frame timings.
+For lower queue latency with bundled DX12, select **Up to 1 Frame** under **DX12 Presentation**. **Up to 2 Frames** gives the GPU more room when a scene is busy. Vulkan telemetry runs on a background queue, including when recording raw frame timings.
+
+If DX12 playback stalls with VSync, try **Immediate Presentation** and relaunch the app. This overrides vertical sync and may cause tearing or increase power consumption. Switch back to **Automatic** to restore the default. The short translation block option for standalone 32-bit executables is experimental and off by default. It can speed up short jobs and slow sustained computation. Metal benchmark recordings require active rendering for at least 80% of the collected interval.
 
 ### Compare Apple Game Porting Toolkit with Mach9
 
@@ -131,8 +134,9 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 | 功能 | 要求 |
 | --- | --- |
-| WinLift 启动器 | macOS 13 或更新版本。默认构建为 Apple 芯片的 arm64 版本。 |
-| 内置 Mach9 | Apple 芯片和 macOS 26.4 或更新版本。已有经过签名的 Mach9 Wine 构建。 |
+| WinLift 启动器 | 目标为 macOS 11 或更新版本的 Apple 芯片 Mac。每款 Mac 都需要使用硬件本身支持的系统。 |
+| 内置 Mach9 | Apple 芯片和经过签名的 Mach9 Wine。0.4.0 需要 macOS 26.4 或更高版本，0.8.0 需要 macOS 27 或更高版本。 |
+| 兼容版 Wine | 多引擎包为 macOS 11 至 15 和 26.0 至 26.3 提供 Wine Stable。需要 [Rosetta](https://support.apple.com/zh-cn/102527)，此模式不支持 Mach9 图形调度。 |
 | Vulkan 自动调度和逐帧记录 | 构建时加入 Mach9 和 Vulkan-Headers。 |
 | Metal 性能基准 | 系统提供 `/usr/bin/metalperftrace`。 |
 | 外部引擎 | 可在「运行设置」选择已安装的 Wine 或 CrossOver。按游戏的 Mach9 配置和 Steam 导入流程适用于内置引擎。 |
@@ -141,7 +145,7 @@ WinLift source is available under the [MIT License](LICENSE). Mach9, Wine, and o
 
 ### 在 Mac 上安装
 
-使用内置 Mach9 的 arm64 DMG 需要 Apple 芯片和 macOS 26.4 或更新版本。
+多引擎 arm64 版本会在目标 Mac 上选择可用引擎。已有的游戏环境请继续使用原引擎。WinLift 会在 Mach9 和 Intel Wine 之间切换前检查环境类型。
 
 1. 在访达里双击 `WinLift-v<版本>-macos-arm64.dmg`。
 2. 在磁盘映像窗口里，把整个 **WinLift 文件夹**拖到 **应用程序**。
@@ -155,7 +159,7 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 
 ### Windows 字体
 
-内置 Mach9 的构建包含简繁中文黑体、宋体、楷体、仿宋，以及兼容 Segoe UI、Arial、Times New Roman、Courier New、Calibri、Cambria 等名称的英文字体。WinLift 启动 Windows 程序时，会在每个 Wine 容器中安装字体和回退规则。正在运行的程序重开后会读到新字体。
+内置 Mach9 的构建包含简繁中文黑体、宋体、楷体、仿宋，兼容 Segoe UI、Arial、Times New Roman、Courier New、Calibri、Cambria 等名称的英文字体，以及日文和韩文回退字体。WinLift 启动 Windows 程序时会检查对应容器，补齐 GDI 和 DirectWrite 所需的字体文件、注册和回退规则。Marlett、Symbol、Webdings 和 Wingdings 等符号字体缺失的中文字符可以通过 GDI 使用备用字体，已有图标仍使用原字形。正在运行的程序重开后会读到新字体。[图形与字体测试](Validation/WindowsGraphicsTest/README.md)
 
 内置字体为可分发的兼容字体。容器 `drive_c/windows/Fonts` 里已有的原版字体仍可使用。字体授权随包放在 `WinLift.app/Contents/Resources/WindowsFonts`，构建时按[上游文件和校验值](Resources/WindowsFonts/sources.tsv)打包。
 
@@ -175,7 +179,7 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
   --vulkan-headers "/path/to/Vulkan-Headers/include"
 ```
 
-脚本自动识别 `BuildInputs/winlift-mach9-v0.4.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。构建 macOS 27 版本时，可以用 `--wine-runtime` 指向已解压的 Mach9 0.8.0。WinLift 会先检查系统是否满足内置引擎最低版本，再把它列在运行设置中。产物默认放在 `dist`，可用 `--output-dir` 指定位置。加上 `--dmg` 或双击 `Build.command` 可生成拖拽安装包。缺少 XCTest 时，可用 `--skip-tests` 构建本机应用。 [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
+多引擎构建会读取 `BuildInputs/winlift-mach9-v0.4.0/wine`、`BuildInputs/winlift-mach9-v0.8.0/wine` 和 `BuildInputs/Vulkan-Headers-1.4.321/include`。运行 `bash scripts/fetch-compatibility-wine.sh` 下载并校验 [Wine Stable 11.0_1](https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.0_1)，再执行 `bash scripts/build-macos.sh --arch arm64`。打包时会包含本地可用的引擎，运行时根据目标系统选择。指定 `--wine-runtime` 时仅打包所选 Mach9。请核对构建日志中的引擎清单。可用 `--output-dir` 指定输出目录，加上 `--dmg` 可生成拖拽安装包。 [Mach9 0.8.0](https://github.com/athei/mach9/releases/tag/v0.8.0)
 
 ### 第一次使用
 
@@ -191,7 +195,9 @@ GitHub Release 的 arm64 ZIP 也内置 Mach9。解压后把整个 `WinLift` 文�
 
 使用内置 Mach9 时，可在「运行设置 → Apple 芯片图形方案」启用按游戏自动选择。WinLift 先检查在软件里填写的启动参数，再看 Windows 程序的图形依赖。信息不明确或有冲突时沿用引擎默认。「性能」里为单款游戏选择的后端优先。每次启动都会在「诊断」记录使用的方案和依据。
 
-使用内置引擎运行 DX12 游戏时，可在「DX12 队列」选择「最多 1 帧」来减少排队。重负载场景可切回「最多 2 帧」。Vulkan 的调度日志和逐帧记录由后台队列写入。
+使用内置引擎运行 DX12 游戏时，可在「DX12 呈现」选择「最多 1 帧」来减少排队。重负载场景可切回「最多 2 帧」。Vulkan 的调度日志和逐帧记录由后台队列写入。
+
+如果 DX12 开启垂直同步时出现卡顿，可尝试「立即呈现」并重启该程序。这个选项会覆盖垂直同步，可能引起画面撕裂或增加耗电。选「自动」即可恢复。独立 32 位程序可试用「32 位短代码块」，默认关闭。短任务可能更快，持续计算可能变慢。Metal 性能测试要求有效画面覆盖至少 80% 的采集时段。
 
 ### 对比 Apple Game Porting Toolkit 和 Mach9
 

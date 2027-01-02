@@ -5,7 +5,7 @@ import WinLiftCore
 struct GamePerformanceView: View {
     @ObservedObject var model: AppModel
     let entry: AppEntry
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var presentationMode
     private struct Draft {
         var settings: GameSettings
         var lowLatency: Bool
@@ -67,10 +67,10 @@ struct GamePerformanceView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(entry.name).font(.system(size: 23, weight: .semibold))
-                    Text(AppLanguage.text("游戏性能", "Game Performance")).foregroundStyle(Theme.muted)
+                    Text(AppLanguage.text("游戏性能", "Game Performance")).foregroundColor(Theme.muted)
                 }
                 Spacer()
-                Button(AppLanguage.text("完成", "Done")) { dismiss() }
+                Button(AppLanguage.text("完成", "Done")) { presentationMode.wrappedValue.dismiss() }
                 Button(AppLanguage.text("保存配置", "Save Settings")) { save() }.keyboardShortcut(.defaultAction)
                     .disabled(!model.lowLatencyAvailable)
             }.padding(22)
@@ -86,7 +86,7 @@ struct GamePerformanceView: View {
         }
         .frame(width: 650, height: 660)
         .background(Theme.background)
-        .tint(Theme.accent)
+        .accentColor(Theme.accent)
     }
 
     private var options: some View {
@@ -98,17 +98,18 @@ struct GamePerformanceView: View {
                     draft.lowLatency = false
                     draft.adaptive = false
                     draft.settings.queue = .engineDefault
+                    draft.settings.compactX86Blocks = nil
                 }
             }
             Picker(AppLanguage.text("图形后端", "Graphics Backend"), selection: fields.settings.backend) {
                 ForEach(GraphicsBackend.allCases, id: \.self) { Text($0.title).tag($0) }
             }
-            Text(backendHelp).font(.caption).foregroundStyle(Theme.muted)
+            Text(backendHelp).font(.caption).foregroundColor(Theme.muted)
             HStack(alignment: .firstTextBaseline, spacing: 18) {
                 Picker(AppLanguage.text("鼠标", "Mouse"), selection: fields.settings.mouse) {
                     ForEach(MouseInput.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
-                Picker(AppLanguage.text("DX12 队列", "DX12 Queue"), selection: fields.settings.queue) {
+                Picker(AppLanguage.text("DX12 呈现", "DX12 Presentation"), selection: fields.settings.queue) {
                     ForEach(FrameQueue.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
             }
@@ -120,21 +121,39 @@ struct GamePerformanceView: View {
             if draft.settings.queue == .one {
                 Text(AppLanguage.text("单帧队列适用于内置引擎的 DX12。重负载场景可能需要两帧队列来维持帧率。",
                                       "The one-frame queue applies to bundled DX12. Heavy scenes may need two frames to sustain FPS."))
-                    .font(.caption).foregroundStyle(Theme.muted)
+                    .font(.caption).foregroundColor(Theme.muted)
+            } else if draft.settings.queue == .immediate {
+                Text(AppLanguage.text("立即呈现会覆盖 DX12 的垂直同步，可能减少卡顿，也可能导致画面撕裂或增加耗电。选「自动」恢复默认行为。",
+                                      "Immediate presentation overrides DX12 VSync. It may reduce stalls, but can cause tearing or increase power use. Select Automatic to restore normal behavior."))
+                    .font(.caption).foregroundColor(Theme.muted)
+            }
+            if entry.architecture == .x86 && entry.steamGame == nil && !entry.isSteamClient && !entry.isSteamInstaller {
+                Toggle(AppLanguage.text("32 位短代码块（实验）", "Short 32-bit Translation Blocks (Experimental)"),
+                       isOn: Binding(get: { draft.settings.compactX86Blocks == true },
+                                     set: { draft.settings.compactX86Blocks = $0 ? true : nil }))
+                    .controlSize(.small)
+                    .help(AppLanguage.text("适合短任务，长时间计算可能变慢。", "May help short tasks. Sustained computation can slow down."))
             }
             adaptiveOptions
+            if !entry.isSteamClient && !entry.isSteamInstaller { fontClarityOptions }
             HStack(spacing: 18) {
                 Toggle("Metal HUD", isOn: fields.settings.metalHUD)
                 Toggle(AppLanguage.text("DXMT 空间升频", "DXMT Spatial Upscaling"), isOn: fields.settings.metalFX)
                 Toggle(AppLanguage.text("FEX JIT 缓存（实验）", "FEX JIT Cache (Experimental)"), isOn: fields.settings.fexDiskCache)
             }.controlSize(.small)
             Toggle(AppLanguage.text("后端诊断日志", "Backend Diagnostics"), isOn: fields.settings.backendDiagnostics).controlSize(.small)
-            TextField(AppLanguage.text("自定义游戏启动参数，每行一个", "Game launch arguments, one per line"), text: fields.settings.launchArguments, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(2...4)
+            let prompt = AppLanguage.text("自定义游戏启动参数，每行一个", "Game launch arguments, one per line")
+            if #available(macOS 13, *) {
+                TextField(prompt, text: fields.settings.launchArguments, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).lineLimit(2...4)
+            } else {
+                Text(prompt).font(.caption)
+                TextEditor(text: fields.settings.launchArguments).frame(height: 56)
+            }
             HStack {
                 Text(entry.steamGame == nil ? AppLanguage.text("配置在下次启动时生效。", "Settings apply on the next launch.")
                     : AppLanguage.text("首次使用此版本请重启 Steam。规则随后在游戏下次启动时生效。", "Restart Steam after upgrading WinLift. Rules apply the next time you launch the game."))
-                    .foregroundStyle(Theme.muted)
+                    .foregroundColor(Theme.muted)
                 Spacer()
                 if let runtime = model.runtime {
                     Button(AppLanguage.text("打开本游戏缓存", "Open Game Cache")) { model.openFolder(WorkspacePaths.renderingCache(for: entry, runtime: runtime)) }
@@ -152,18 +171,33 @@ struct GamePerformanceView: View {
                         Text("\(fps) FPS").tag(Optional(fps))
                     }
                 }
+                .disabled(!model.adaptiveAvailable || (!draft.adaptive || draft.lowLatency) && draft.settings.adaptiveFontClarity != true)
                 Picker(AppLanguage.text("调度强度", "Pacing Intensity"), selection: Binding(
                     get: { draft.settings.adaptiveIntensity ?? .standard },
                     set: { draft.settings.adaptiveIntensity = $0 }
                 )) {
                     ForEach(AdaptiveIntensity.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
+                .disabled(!draft.adaptive || draft.lowLatency || !model.adaptiveAvailable)
             }
-            .disabled(!draft.adaptive || draft.lowLatency || !model.adaptiveAvailable)
             Text(draft.lowLatency
                  ? AppLanguage.text("低输入延迟已开启，自动调度只监测帧时间。", "Low Input Latency is on. Adaptive Pacing only monitors frame timing.")
                  : AppLanguage.text("低于目标时撤掉 WinLift 的限帧并暂缓试调。低强度减少采样和试调频率，高强度更快响应。", "Below the target, WinLift removes its cap and pauses testing. Low samples and tests less often. High reacts sooner."))
-                .font(.caption).foregroundStyle(Theme.muted)
+                .font(.caption).foregroundColor(Theme.muted)
+        }
+    }
+
+    private var fontClarityOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(AppLanguage.text("自适应字体清晰度", "Adaptive Text Clarity"), isOn: Binding(
+                get: { draft.settings.adaptiveFontClarity == true },
+                set: { draft.settings.adaptiveFontClarity = $0 ? true : nil }
+            ))
+            .controlSize(.small)
+            .disabled(!model.adaptiveAvailable)
+            Text(AppLanguage.text("有可用的 Vulkan 帧时间时，按最低目标帧率判断余量。下次从 WinLift 启动时调整小字号笔画对比度。未设置目标时按 60 FPS 判断。",
+                                  "Uses available Vulkan frame timings to judge headroom against the FPS target. Small-text contrast adjusts on the next launch from WinLift. The default target is 60 FPS."))
+                .font(.caption).foregroundColor(Theme.muted)
         }
     }
 
@@ -171,7 +205,7 @@ struct GamePerformanceView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(AppLanguage.text("同场景基准", "Repeatable Benchmark"), systemImage: "chart.xyaxis.line").font(.headline)
             Text(AppLanguage.text("固定路线、画质和刷新率并关闭插帧。每种配置录三轮，冷缓存和热缓存分别比较。", "Keep the route, graphics and refresh rate fixed and disable frame generation. Record three runs per setup and compare cold and warm caches separately."))
-                .font(.caption).foregroundStyle(Theme.muted)
+                .font(.caption).foregroundColor(Theme.muted)
             TextField(AppLanguage.text("场景标签（例如 主菜单 · 1080p · 120Hz）", "Scene label (e.g. Main menu · 1080p · 120 Hz)"), text: fields.scene).textFieldStyle(.roundedBorder)
             HStack(spacing: 13) {
                 Picker(AppLanguage.text("缓存", "Cache"), selection: fields.condition) {
@@ -194,7 +228,7 @@ struct GamePerformanceView: View {
                               || model.benchmarkID != nil || !MetalBenchmark.available)
                 }
                 Text(recording || model.benchmarkID == nil ? model.benchmarkMessage : "").font(.caption)
-                    .foregroundStyle(Theme.muted)
+                    .foregroundColor(Theme.muted)
             }
             if let pair = toolkitComparison {
                 let mach9 = decimal(pair.mach9.medianFPS)
@@ -245,13 +279,13 @@ struct GamePerformanceView: View {
                         Text([run.scene, run.engineName, backend, run.condition.title].compactMap { $0 }.joined(separator: " · "))
                             .font(.system(size: 12, weight: .medium))
                         Spacer()
-                        Text("\(run.metrics.fps, specifier: "%.1f") FPS").monospacedDigit()
+                        Text("\(run.metrics.fps, specifier: "%.1f") FPS").stableDigits()
                     }
-                    Text(metricsLine(run)).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                    Text(metricsLine(run)).font(.caption.monospacedDigit()).foregroundColor(Theme.muted)
                 }.padding(10).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 7))
             }
             Text(AppLanguage.text("GPU 完成到显示是呈现指标。鼠标到画面的延迟来自你填写的录像测量。", "Presentation latency measures GPU completion to display. Input latency uses the value you enter from your video."))
-                .font(.caption).foregroundStyle(Theme.muted)
+                .font(.caption).foregroundColor(Theme.muted)
         }
     }
 

@@ -75,8 +75,8 @@ public enum WorkspacePaths {
         let values = try? binary.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let revision = "\(values?.fileSize ?? 0)-\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
         let runtimeVersion: String
-        if RuntimeDiscovery.isBundledWine(runtime) {
-            runtimeVersion = (Bundle.main.infoDictionary?["WinLiftEngineRevision"] as? String) ?? revision
+        if let engine = RuntimeDiscovery.packagedEngine(for: runtime) {
+            runtimeVersion = engine.revision
         } else {
             let graphics = RuntimeDiscovery.toolkitLibrary(for: runtime.executableURL)
                 .flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) }

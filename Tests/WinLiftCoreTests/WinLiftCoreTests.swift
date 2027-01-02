@@ -481,7 +481,45 @@ final class WinLiftCoreTests: XCTestCase {
         try files.createSymbolicLink(at: drives.appendingPathComponent("c:"),
                                      withDestinationURL: prefix.appendingPathComponent("drive_c", isDirectory: true))
         try Data("revision-1".utf8).write(to: fonts.appendingPathComponent("revision"))
-        try Data("font registration".utf8).write(to: fonts.appendingPathComponent("compatibility.inf"))
+        let rules = #"""
+        [FontAliases]
+        HKCU,"%Replacements%","Segoe UI",0x2,"Selawik"
+        HKCU,"%Replacements%","宋体",0x2,"Noto Serif CJK SC"
+        [FontLinks]
+        HKLM,"%SystemLink%","Segoe UI",0x10008,"%SansSC%"
+        [Strings]
+        SansSC="NotoSansCJKsc-Regular.otf,Noto Sans CJK SC"
+        """#
+        try rules.write(to: fonts.appendingPathComponent("compatibility.inf"), atomically: true, encoding: .utf8)
+        let userRegistry = #"""
+        WINE REGISTRY Version 2
+
+        [Software\\Wine\\Fonts\\Replacements] 0
+        "Segoe UI"="User Interface Font"
+        "\x5b8b\x4f53"="Noto Serif CJK SC"
+
+        [Software\\WinLift\\Fonts] 0
+        "Compatibility-revision-1"="1"
+        """#
+        let systemRegistry = #"""
+        WINE REGISTRY Version 2
+
+        [Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink] 0
+        "Segoe UI"=str(7):"Custom.ttf,Custom\0NotoSansCJKsc-Regular.otf,Noto Sans CJK SC\0"
+
+        [Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts] 0
+        "WinLift existing (TrueType)"="existing.ttf"
+        "WinLift new (OpenType)"="new.otf"
+        """#
+        let user = prefix.appendingPathComponent("user.reg")
+        let system = prefix.appendingPathComponent("system.reg")
+        func installRules(_ arguments: [String]) throws -> Int32 {
+            if arguments.first == "rundll32.exe" {
+                try userRegistry.write(to: user, atomically: true, encoding: .utf8)
+                try systemRegistry.write(to: system, atomically: true, encoding: .utf8)
+            }
+            return 0
+        }
         try Data("bundled font".utf8).write(to: fonts.appendingPathComponent("existing.ttf"))
         try Data("new font".utf8).write(to: fonts.appendingPathComponent("new.otf"))
         let existing = windowsFonts.appendingPathComponent("existing.ttf")
@@ -494,23 +532,37 @@ final class WinLiftCoreTests: XCTestCase {
         XCTAssertTrue(try pack.install(in: prefix) { arguments in
             if arguments.first == "rundll32.exe" {
                 XCTAssertTrue(arguments.last?.hasPrefix(#"C:\windows\WinLiftFontSetup\winlift-fonts-"#) == true)
+                let setup = prefix.appendingPathComponent("drive_c/windows/WinLiftFontSetup")
+                let file = try XCTUnwrap(files.contentsOfDirectory(at: setup, includingPropertiesForKeys: nil).first)
+                let generated = try String(contentsOf: file, encoding: .utf16)
+                XCTAssertTrue(generated.contains(#""WinLift new (OpenType)",0x1000,"new.otf""#))
             }
-            return 0
+            return try installRules(arguments)
         })
         XCTAssertFalse(try pack.install(in: prefix) { _ in
             XCTFail("The installed revision should skip Wine setup")
             return 1
         })
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
+        try userRegistry.replacingOccurrences(of: #""\x5b8b\x4f53"="Noto Serif CJK SC""#, with: "")
+            .write(to: user, atomically: true, encoding: .utf8)
+        XCTAssertTrue(try pack.install(in: prefix, run: installRules))
+        try systemRegistry.replacingOccurrences(of: #"NotoSansCJKsc-Regular.otf,Noto Sans CJK SC\0"#, with: "")
+            .write(to: system, atomically: true, encoding: .utf8)
+        XCTAssertTrue(try pack.install(in: prefix, run: installRules))
+        try systemRegistry.replacingOccurrences(of: #""WinLift new (OpenType)"="new.otf""#, with: "")
+            .write(to: system, atomically: true, encoding: .utf8)
+        XCTAssertTrue(try pack.install(in: prefix, run: installRules))
+        XCTAssertEqual(try String(contentsOf: user, encoding: .utf8), userRegistry)
         let installed = windowsFonts.appendingPathComponent("new.otf")
         XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
         try files.removeItem(at: installed)
         XCTAssertThrowsError(try pack.install(in: prefix) { $0.first == "reg.exe" ? 1 : 0 })
         XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
         XCTAssertFalse(files.fileExists(atPath: prefix.appendingPathComponent(".winlift-fonts").path))
-        XCTAssertTrue(try pack.install(in: prefix) { _ in 0 })
+        XCTAssertTrue(try pack.install(in: prefix, run: installRules))
         try Data().write(to: installed)
-        XCTAssertTrue(try pack.install(in: prefix) { _ in 0 })
+        XCTAssertTrue(try pack.install(in: prefix, run: installRules))
         XCTAssertEqual(try String(contentsOf: installed, encoding: .utf8), "new font")
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "user font")
     }
@@ -529,6 +581,15 @@ final class WinLiftCoreTests: XCTestCase {
         try writer.close()
         XCTAssertTrue(currentRun.isUpdateRestart(exitCode: 42))
         XCTAssertFalse(currentRun.isUpdateRestart(exitCode: 1))
+
+        let chineseRun = SteamBootstrapLog(in: temporary)
+        XCTAssertFalse(chineseRun.isUpdateRestart(exitCode: 42))
+        let chineseWriter = try FileHandle(forWritingTo: path)
+        try chineseWriter.seekToEnd()
+        try chineseWriter.write(contentsOf: Data("[2026-12-28 20:56:46] 更新完成，正在启动 Steam...\r\n".utf8))
+        try chineseWriter.close()
+        XCTAssertTrue(chineseRun.isUpdateRestart(exitCode: 42))
+        XCTAssertFalse(chineseRun.isUpdateRestart(exitCode: 1))
     }
 
     func testManagedEnglishNamesReuseAnExistingRenderingCache() throws {

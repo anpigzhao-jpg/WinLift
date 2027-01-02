@@ -100,8 +100,15 @@ final class AppModel: ObservableObject {
     @Published var runtimes: [WineRuntime] = []
     @Published var bottles: [String] = []
     @Published var states: [UUID: AppRunState] = [:]
-    @Published private(set) var performance: [UUID: PerformanceSnapshot] = [:]
-    @Published var logs: [String] = []
+    private var previewActive = true
+    private(set) var performance: [UUID: PerformanceSnapshot] = [:] {
+        willSet { if previewActive { objectWillChange.send() } }
+    }
+    // Output is archived continuously. Only the visible preview needs a
+    // SwiftUI refresh; refreshing the whole library costs work during games.
+    var logs: [String] = [] {
+        willSet { if previewActive && section == .diagnostics { objectWillChange.send() } }
+    }
     @Published var showSettings = false
     @Published var errorMessage: String?
     @Published private var detectedEngineVersion: String?
@@ -137,6 +144,9 @@ final class AppModel: ObservableObject {
         didSet { persistSettings() }
     }
     @Published var automaticGraphics: Bool {
+        didSet { persistSettings() }
+    }
+    @Published var steamAdaptiveDPI: Bool? {
         didSet { persistSettings() }
     }
     @Published var libraryScanMode: LibraryScanMode {
@@ -219,6 +229,7 @@ final class AppModel: ObservableObject {
         bottle = settings.bottle
         autoLaunch = settings.autoLaunch
         automaticGraphics = settings.automaticGraphics ?? true
+        steamAdaptiveDPI = settings.steamAdaptiveDPI
         libraryScanMode = settings.libraryScanMode ?? .quick
         scanFolders = settings.scanFolders ?? []
         removedDiscoveries = settings.removedDiscoveries ?? []
@@ -402,6 +413,13 @@ final class AppModel: ObservableObject {
             default: false
             }
         }
+    }
+
+    func setPreviewActive(_ active: Bool) {
+        guard active != previewActive else { return }
+        previewActive = active
+        outputBuffer.setActive(active)
+        if active { objectWillChange.send() }
     }
 
     func pauseLibraryScanning() {
@@ -619,9 +637,12 @@ final class AppModel: ObservableObject {
         do {
             let buffer = outputBuffer!
             if entry.steamGame != nil, steamMonitors[entry.id] == nil, adaptiveAvailable,
-               entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true {
+               SteamAdaptiveMonitor.shouldStart(for: entry, store: store) {
                 steamMonitors[entry.id] = try SteamAdaptiveMonitor(entry: entry, runtime: runtime, store: store) { [weak self] in
                     Task { @MainActor in self?.steamMonitors.removeValue(forKey: entry.id) }
+                } onFontClarity: { message in
+                    diagnostics?.record(message)
+                    buffer.submit("\(entry.name) · \(message)")
                 } report: { [weak self] snapshot in
                     diagnostics?.record(snapshot)
                     Task { @MainActor in self?.performance[entry.id] = snapshot }
@@ -793,18 +814,18 @@ final class AppModel: ObservableObject {
                 let target = try await Task.detached(priority: .utility) {
                     try MetalBenchmark.gamePID(entry: entry, store: store, launchedPID: pid, runtime: runtime)
                 }.value
-                try await Task.sleep(for: .seconds(3))
+                try await Task.sleep(nanoseconds: UInt64(3) * 1_000_000_000)
                 if runFolder == nil || !FileManager.default.fileExists(atPath: raw.path) {
                     try VulkanFrameCapture.start(at: raw)
                 }
                 defer { if runFolder == nil { try? FileManager.default.removeItem(at: raw) } }
                 let start = Date()
                 benchmarkStatus = .recording(seconds)
-                try await Task.sleep(for: .seconds(seconds))
+                try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
                 let end = Date()
                 benchmarkStatus = .calculating
                 // The system publishes completed timing intervals asynchronously.
-                try await Task.sleep(for: .seconds(2))
+                try await Task.sleep(nanoseconds: UInt64(2) * 1_000_000_000)
                 let metrics = try await Task.detached(priority: .utility) {
                     var metrics = try MetalBenchmark.capture(pid: target, from: start, to: end)
                     metrics.addFrameIntervals(VulkanFrameCapture.frames(at: raw, pid: target, from: start, to: end))
@@ -932,6 +953,7 @@ final class AppModel: ObservableObject {
         settings.bottle = bottle
         settings.autoLaunch = autoLaunch
         settings.automaticGraphics = automaticGraphics
+        settings.steamAdaptiveDPI = steamAdaptiveDPI
         settings.libraryScanMode = libraryScanMode
         settings.scanFolders = scanFolders.isEmpty ? nil : scanFolders
         settings.removedDiscoveries = removedDiscoveries.isEmpty ? nil : removedDiscoveries
@@ -966,27 +988,50 @@ final class AppModel: ObservableObject {
 /// an unbounded number of UI updates or retain unbounded output in memory.
 private final class OutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending = ""
+    private var pending = Data()
     private var scheduled = false
+    private var active = true
     private let deliver: @MainActor @Sendable (String) -> Void
 
     init(deliver: @escaping @MainActor @Sendable (String) -> Void) { self.deliver = deliver }
 
+    func setActive(_ value: Bool) {
+        lock.lock()
+        active = value
+        scheduleIfNeeded()
+        lock.unlock()
+    }
+
     func submit(_ output: String) {
         lock.lock()
-        pending = String((pending + String(output.prefix(8192))).suffix(16384))
-        let shouldSchedule = !scheduled
-        scheduled = true
-        lock.unlock()
-        if shouldSchedule {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) { [self] in
-                lock.lock()
-                let text = pending
-                pending = ""
-                scheduled = false
-                lock.unlock()
-                Task { @MainActor [deliver] in deliver(text) }
+        // Retain the newest bytes without walking all previous Unicode text
+        // for every pipe write. This limit applies to the preview only.
+        let limit = 16 * 1024
+        if output.utf8.count >= limit {
+            pending = Data(output.utf8.suffix(limit))
+        } else {
+            if pending.count + output.utf8.count > limit {
+                pending.removeFirst(pending.count + output.utf8.count - limit)
             }
+            pending.append(contentsOf: output.utf8)
+        }
+        scheduleIfNeeded()
+        lock.unlock()
+    }
+
+    // Called under the lock. No periodic flush while another app is active.
+    private func scheduleIfNeeded() {
+        guard active, !pending.isEmpty, !scheduled else { return }
+        scheduled = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) { [self] in
+            lock.lock()
+            scheduled = false
+            guard active else { lock.unlock(); return }
+            let bytes = pending
+            pending = Data()
+            lock.unlock()
+            let text = String(decoding: bytes.drop(while: { $0 & 0xc0 == 0x80 }), as: UTF8.self)
+            Task { @MainActor [deliver] in deliver(text) }
         }
     }
 }

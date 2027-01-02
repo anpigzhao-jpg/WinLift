@@ -30,11 +30,12 @@ public enum MouseInput: String, Codable, CaseIterable, Sendable {
 }
 
 public enum FrameQueue: String, Codable, CaseIterable, Sendable {
-    case automatic, engineDefault, two, one
+    case automatic, engineDefault, two, one, immediate
 
     public var title: String {
         switch self {
-        case .automatic: AppLanguage.text("跟随低延迟模式", "Follow Low-Latency Mode")
+        case .automatic: AppLanguage.text("自动", "Automatic")
+        case .immediate: AppLanguage.text("立即呈现", "Immediate Presentation")
         case .engineDefault: AppLanguage.text("引擎默认", "Engine Default")
         case .two: AppLanguage.text("最多 2 帧", "Up to 2 Frames")
         case .one: AppLanguage.text("最多 1 帧", "Up to 1 Frame")
@@ -70,6 +71,8 @@ public struct GameSettings: Codable, Equatable, Sendable {
     public var launchArguments = ""
     public var minimumFPS: Int?
     public var adaptiveIntensity: AdaptiveIntensity?
+    public var adaptiveFontClarity: Bool?
+    public var compactX86Blocks: Bool?
 
     public init() {}
 
@@ -105,8 +108,28 @@ public struct PerformanceConfiguration: Codable, Equatable, Sendable {
         case .one: return canUseDX12 ? 1 : nil
         case .two: return 2
         case .automatic: return lowLatency && canUseDX12 ? 2 : nil
-        case .engineDefault: return nil
+        case .engineDefault, .immediate: return nil
         }
+    }
+
+    // Keep frame latency and presentation mode separate. An explicit
+    // one/two-frame queue must never silently override vertical sync.
+    func tuning(for entry: AppEntry, graphics: GraphicsPlan,
+                inherited: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        guard !entry.isSteamClient, !entry.isSteamInstaller else { return [:] }
+        var result: [String: String] = [:]
+        let confirmed = graphics.backend == .direct3D12
+        let requested = settings.queue == .immediate && (confirmed || graphics.backend == .engineDefault)
+        if requested && inherited["VKD3D_SWAPCHAIN_PRESENT_MODE"] == nil {
+            result["VKD3D_SWAPCHAIN_PRESENT_MODE"] = "IMMEDIATE"
+        }
+        // A launcher can have a different bitness from the game it starts.
+        // Match the executable in compatdb, never export this to the whole bottle.
+        if entry.steamGame == nil, entry.architecture == .x86, settings.compactX86Blocks == true,
+           inherited["FEX_MAXINST"] == nil {
+            result["FEX_MAXINST"] = "64"
+        }
+        return result
     }
 }
 
@@ -170,10 +193,16 @@ enum GameRules {
 
         var options = cache ?? cacheSettings(entry: entry, runtime: runtime, prefix: prefix, store: store,
                                              fex: settings.fexDiskCache, driveMappings: driveMappings)
+        let fontClarity = AdaptiveFontClarity(entry: entry, runtime: runtime, store: store, graphics: graphics)
         if graphics.mayPresentWithVulkan, (name.lowercased() != "steam.exe" || entry.steamGame != nil),
-           (config.adaptive || settings.vulkanTiming), let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
-            options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
-                ?? store.frameCaptureURL(for: entry.id)).path
+           config.adaptive || settings.vulkanTiming || fontClarity != nil, let layer = RuntimeDiscovery.adaptiveLayer(for: runtime) {
+            if config.adaptive || settings.vulkanTiming {
+                options["WINLIFT_FRAME_RAW_PATH"] = (runFolder?.appendingPathComponent("frames.log")
+                    ?? store.frameCaptureURL(for: entry.id)).path
+            }
+            if fontClarity?.sharpen == true {
+                options["FREETYPE_PROPERTIES"] = AdaptiveFontClarity.freeTypeProperties
+            }
             if entry.steamGame != nil {
                 options["VK_ADD_LAYER_PATH"] = layer.path
                 options["VK_INSTANCE_LAYERS"] = AdaptiveSession.layerName
@@ -202,6 +231,7 @@ enum GameRules {
             options["DXMT_CONFIG"] = "d3d11.metalSpatialUpscaleFactor=1.25;"
         }
         let queueLimit = config.queueLimit(for: graphics)
+        options.merge(config.tuning(for: entry, graphics: graphics)) { original, _ in original }
         if let queueLimit, name.lowercased() != "steam.exe" || entry.steamGame != nil {
             options["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] = String(queueLimit)
         }
@@ -237,7 +267,8 @@ enum GameRules {
         ].compactMapValues { $0 }
         if fex, let directory = folder("FEX").flatMap(drives.windowsPath) {
             options["FEX_DISKCACHE"] = "1"
-            options["FEX_DISKCACHEPATH"] = directory
+            // FEX concatenates the build identifier directly onto this path.
+            options["FEX_DISKCACHEPATH"] = directory.hasSuffix("\\") ? directory : directory + "\\"
         }
         return options
     }

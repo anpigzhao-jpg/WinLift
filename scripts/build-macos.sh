@@ -62,8 +62,20 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 2 ;;
 esac
 LOCAL_RUNTIME="$ROOT/BuildInputs/winlift-mach9-v0.4.0/wine"
-if [ "$ARCH" != "x86_64" ] && [ -z "$WINE_RUNTIME" ] && [ -x "$LOCAL_RUNTIME/bin/wine" ]; then
-  WINE_RUNTIME="$LOCAL_RUNTIME"
+MODERN_RUNTIME="$ROOT/BuildInputs/winlift-mach9-v0.8.0/wine"
+FALLBACK_RUNTIME=""
+LEGACY_RUNTIME=""
+# Use the target Mac, never the build host, to choose between these engines.
+# An explicit --wine-runtime still requests a single-engine build.
+if [ "$ARCH" != "x86_64" ] && [ -z "$WINE_RUNTIME" ]; then
+  if [ -x "$MODERN_RUNTIME/bin/wine" ]; then
+    WINE_RUNTIME="$MODERN_RUNTIME"
+    if [ -x "$LOCAL_RUNTIME/bin/wine" ]; then FALLBACK_RUNTIME="$LOCAL_RUNTIME"; fi
+  elif [ -x "$LOCAL_RUNTIME/bin/wine" ]; then
+    WINE_RUNTIME="$LOCAL_RUNTIME"
+  fi
+  COMPAT="$ROOT/BuildInputs/WineLegacy/Wine Stable.app/Contents/Resources/wine"
+  if [ -x "$COMPAT/bin/wine" ]; then LEGACY_RUNTIME="$COMPAT"; fi
 fi
 if [ -n "$WINE_RUNTIME" ] && [ "$ARCH" = "x86_64" ]; then
   echo "The Mach9 Wine runtime requires an Apple silicon build." >&2
@@ -91,7 +103,7 @@ check_destination() {
 if [ -d "$DEST" ]; then check_destination; fi
 
 cd "$ROOT"
-export MACOSX_DEPLOYMENT_TARGET=13.0
+export MACOSX_DEPLOYMENT_TARGET=11.0
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$CACHE_DIR/SwiftModules}"
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-$CLANG_MODULE_CACHE_PATH}"
 if [ "$RUN_TESTS" -eq 1 ]; then xcrun swift test --scratch-path "$CACHE_DIR/Build"; fi
@@ -100,11 +112,17 @@ STAGE="$(mktemp -d "$OUTPUT_DIR/.package.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 BINARIES=()
 for TARGET_ARCH in "${ARCHES[@]}"; do
-  xcrun swift build --scratch-path "$CACHE_DIR/Build" -c release --arch "$TARGET_ARCH" --product WinLift
-  BIN_DIR="$(xcrun swift build --scratch-path "$CACHE_DIR/Build" -c release --arch "$TARGET_ARCH" --show-bin-path)"
-  # Some SwiftPM versions reuse the release output path across architectures.
-  xcrun lipo "$BIN_DIR/WinLift" -verify_arch "$TARGET_ARCH"
-  cp "$BIN_DIR/WinLift" "$STAGE/WinLift-$TARGET_ARCH"
+  # Some SwiftPM toolchains clamp a deployment target of 11 to 12.
+  # Build both modules for the exact target and check the linked binary.
+  OBJECTS="$STAGE/objects-$TARGET_ARCH"
+  mkdir -p "$OBJECTS"
+  FLAGS=(-target "$TARGET_ARCH-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -swift-version 5 -parse-as-library -O -whole-module-optimization)
+  xcrun swiftc "${FLAGS[@]}" -emit-library -static -emit-module -module-name WinLiftCore \
+    Sources/WinLiftCore/*.swift -o "$OBJECTS/libWinLiftCore.a"
+  xcrun swiftc "${FLAGS[@]}" -module-name WinLift -I "$OBJECTS" -L "$OBJECTS" -lWinLiftCore \
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks Sources/WinLift/*.swift -o "$STAGE/WinLift-$TARGET_ARCH"
+  xcrun lipo "$STAGE/WinLift-$TARGET_ARCH" -verify_arch "$TARGET_ARCH"
+  xcrun vtool -show-build "$STAGE/WinLift-$TARGET_ARCH" | awk '$1 == "minos" && $2 == "11.0" {ok=1} END {exit !ok}'
   BINARIES+=("$STAGE/WinLift-$TARGET_ARCH")
 done
 
@@ -125,14 +143,34 @@ cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
 chmod 755 "$APP" "$APP/Contents" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 chmod 644 "$APP/Contents/Info.plist" "$APP/Contents/Resources/"*
-if [ -n "$WINE_RUNTIME" ]; then
-  WINE_MINIMUM_OS="$(xcrun vtool -show-build -arch arm64 "$WINE_RUNTIME/bin/wine" | awk '$1 == "minos" { print $2; exit }')"
-  if [[ ! "$WINE_MINIMUM_OS" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-    echo "Could not read the Mach9 loader's minimum macOS version." >&2
-    exit 1
+# Swift concurrency is provided by the OS on 12+. On Big Sur dyld uses
+# the back-deployment library from the same toolchain that built the app.
+SWIFT_LIB="$(dirname "$(xcrun --find swiftc)")/../lib/swift-5.5/macosx/libswift_Concurrency.dylib"
+mkdir -p "$APP/Contents/Frameworks"
+cp "$SWIFT_LIB" "$APP/Contents/Frameworks/"
+codesign --force --sign "${SIGN_IDENTITY:--}" "$APP/Contents/Frameworks/libswift_Concurrency.dylib"
+
+package_engine() {
+  local source="$1" folder="$2" key="$3" arch="$4" min revision binary
+  for binary in wine wineserver; do
+    [ -x "$source/bin/$binary" ] || { echo "Missing $source/bin/$binary" >&2; exit 1; }
+    xcrun lipo "$source/bin/$binary" -verify_arch "$arch"
+  done
+  min="$(xcrun vtool -show-build -arch "$arch" "$source/bin/wine" | awk '$1 == "minos" {print $2}')"
+  [[ "$min" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "Invalid minimum OS for $source" >&2; exit 1; }
+  revision="$(shasum -a 256 "$source/bin/wine" | awk '{print $1}')"
+  /usr/libexec/PlistBuddy -c "Add :${key}MinimumOS string $min" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :${key}Revision string $revision" "$APP/Contents/Info.plist"
+  ditto "$source" "$APP/Contents/Resources/$folder"
+  if [ -d "$source/wine.app" ]; then
+    codesign --verify --strict "$APP/Contents/Resources/$folder/wine.app"
   fi
-  /usr/libexec/PlistBuddy -c "Add :WinLiftEngineMinimumOS string $WINE_MINIMUM_OS" "$APP/Contents/Info.plist"
-  ditto "$WINE_RUNTIME" "$APP/Contents/Resources/wine"
+  echo "Included $folder ($arch, macOS $min)"
+}
+if [ -n "$WINE_RUNTIME" ]; then package_engine "$WINE_RUNTIME" wine WinLiftEngine arm64; fi
+if [ -n "$FALLBACK_RUNTIME" ]; then package_engine "$FALLBACK_RUNTIME" Wine26 WinLiftEngine26 arm64; fi
+if [ -n "$LEGACY_RUNTIME" ]; then package_engine "$LEGACY_RUNTIME" WineLegacy WinLiftLegacy x86_64; fi
+if [ -n "$WINE_RUNTIME" ] || [ -n "$LEGACY_RUNTIME" ]; then
   bash "$ROOT/scripts/bundle-windows-fonts.sh" "$APP/Contents/Resources/WindowsFonts"
   if [ -n "$VULKAN_HEADERS" ]; then
     LAYER="$APP/Contents/Resources/AdaptiveVulkanLayer"
@@ -155,7 +193,7 @@ ditto -c -k --sequesterRsrc --keepParent "$PACKAGE" "$STAGE/archive.zip"
 chmod 644 "$STAGE/archive.zip"
 if [ "$BUILD_DMG" -eq 1 ]; then
   VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-  if [ -n "$WINE_RUNTIME" ]; then
+  if [ -n "$WINE_RUNTIME" ] || [ -n "$LEGACY_RUNTIME" ]; then
     DMG_NAME="WinLift-v$VERSION-macos-$ARCH.dmg"
   else
     DMG_NAME="WinLift-v$VERSION-launcher-macos-$ARCH.dmg"

@@ -2,6 +2,21 @@ import XCTest
 @testable import WinLiftCore
 
 final class DiagnosticArchiveTests: XCTestCase {
+    func testPumpKeepsEveryByteAcrossMultipleDrainsAndEOF() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let run = try LibraryStore(root: folder).startDiagnosticRun()
+        let pump = try OutputPump { run.record($0) }
+        let payload = Data(String(repeating: "字体测试🎮\n", count: 75_000).utf8) + Data([0, 255, 65])
+        for start in stride(from: 0, to: payload.count, by: 8191) {
+            try pump.pipe.fileHandleForWriting.write(contentsOf: payload[start..<min(start + 8191, payload.count)])
+        }
+        try pump.pipe.fileHandleForWriting.close()
+        pump.drainPending()
+        pump.drainPending()
+        XCTAssertEqual(try Data(contentsOf: run.directory.appendingPathComponent("run.log")), payload)
+    }
+
     func testDistinctRunsKeepAllOutputBytesAndPerformance() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

@@ -14,8 +14,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshVisibleLibrary(checkSteamUninstalls: true) }
-    func applicationDidResignActive(_ notification: Notification) { model?.pauseLibraryScanning() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.setPreviewActive(true)
+        model?.refreshVisibleLibrary(checkSteamUninstalls: true)
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        model?.setPreviewActive(false)
+        model?.pauseLibraryScanning()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.requestTermination() == false ? .terminateCancel : .terminateNow
@@ -41,6 +47,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
 @main
 @MainActor
+enum WinLiftEntry {
+    static func main() {
+        if #available(macOS 13, *) { WinLiftApp.main() }
+        else { LegacyWinLiftApp.main() }
+    }
+}
+
+@available(macOS 13, *)
+@MainActor
 struct WinLiftApp: App {
     fileprivate static let mainWindowID = "winlift-main"
     @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
@@ -49,32 +64,54 @@ struct WinLiftApp: App {
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
             LauncherWindow(model: model, delegate: delegate)
+                .modifier(WindowOpener(delegate: delegate))
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1000, height: 700)
-        .commands {
-            CommandMenu(AppLanguage.text("语言", "Language")) {
-                Picker(AppLanguage.text("界面语言", "Interface Language"), selection: $model.language) {
-                    ForEach(AppLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.pickerStyle(.inline).disabled(model.workspaceOpening)
-            }
-            CommandGroup(replacing: .newItem) {
-                Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
-                Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
-                    .disabled(model.workspaceOpening)
-                Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
-                    .disabled(model.libraryScanMode == .off || model.workspaceOpening)
-            }
-            CommandGroup(replacing: .appSettings) {
-                Button(AppLanguage.text("运行设置…", "Run Settings…")) {
-                    delegate.showMainWindow()
-                    model.showSettings = true
-                }.keyboardShortcut(",").disabled(model.workspaceOpening)
-            }
-            CommandGroup(after: .windowArrangement) {
-                Button(AppLanguage.text("显示主窗口", "Show Main Window")) { delegate.showMainWindow() }
-                    .keyboardShortcut("1", modifiers: .command)
-            }
+        .commands { LauncherCommands(model: model, delegate: delegate) }
+    }
+}
+
+@MainActor
+private struct LegacyWinLiftApp: App {
+    @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var delegate
+    @StateObject private var model = AppModel()
+
+    var body: some Scene {
+        WindowGroup {
+            LauncherWindow(model: model, delegate: delegate)
+        }
+        .windowStyle(HiddenTitleBarWindowStyle())
+        .commands { LauncherCommands(model: model, delegate: delegate) }
+    }
+}
+
+@MainActor
+private struct LauncherCommands: Commands {
+    @ObservedObject var model: AppModel
+    let delegate: ApplicationDelegate
+    var body: some Commands {
+        CommandMenu(AppLanguage.text("语言", "Language")) {
+            Picker(AppLanguage.text("界面语言", "Interface Language"), selection: $model.language) {
+                ForEach(AppLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
+            }.pickerStyle(InlinePickerStyle()).disabled(model.workspaceOpening)
+        }
+        CommandGroup(replacing: .newItem) {
+            Button(AppLanguage.text("添加 EXE…", "Add EXE…"), action: model.chooseFiles).keyboardShortcut("o")
+            Button(AppLanguage.text("添加游戏文件夹…", "Add Game Folder…"), action: model.chooseGameFolder)
+                .disabled(model.workspaceOpening)
+            Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
+                .disabled(model.libraryScanMode == .off || model.workspaceOpening)
+        }
+        CommandGroup(replacing: .appSettings) {
+            Button(AppLanguage.text("运行设置…", "Run Settings…")) {
+                delegate.showMainWindow()
+                model.showSettings = true
+            }.keyboardShortcut(",").disabled(model.workspaceOpening)
+        }
+        CommandGroup(after: .windowArrangement) {
+            Button(AppLanguage.text("显示主窗口", "Show Main Window")) { delegate.showMainWindow() }
+                .keyboardShortcut("1", modifiers: .command)
         }
     }
 }
@@ -83,7 +120,6 @@ struct WinLiftApp: App {
 private struct LauncherWindow: View {
     @ObservedObject var model: AppModel
     let delegate: ApplicationDelegate
-    @Environment(\.openWindow) private var openWindow
 
     init(model: AppModel, delegate: ApplicationDelegate) {
         self.model = model
@@ -96,7 +132,7 @@ private struct LauncherWindow: View {
             .background(WindowObserver(delegate: delegate, title: "WinLift"))
             .onAppear {
                 delegate.model = model
-                delegate.openMainWindow = { [openWindow] in openWindow(id: WinLiftApp.mainWindowID) }
+                model.setPreviewActive(NSApp.isActive)
                 model.refreshVisibleLibrary()
             }
             .onDisappear { model.pauseLibraryScanning() }
@@ -140,6 +176,17 @@ private struct WindowObserver: NSViewRepresentable {
                 delegate?.mainWindow = window
                 window.title = title
             }
+        }
+    }
+}
+
+@available(macOS 13, *)
+private struct WindowOpener: ViewModifier {
+    let delegate: ApplicationDelegate
+    @Environment(\.openWindow) private var openWindow
+    func body(content: Content) -> some View {
+        content.onAppear {
+            delegate.openMainWindow = { [openWindow] in openWindow(id: WinLiftApp.mainWindowID) }
         }
     }
 }

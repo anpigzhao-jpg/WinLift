@@ -13,7 +13,7 @@ targets.append(.executableTarget(name: "WinLift", dependencies: ["WinLiftCore"])
 
 let package = Package(
     name: "WinLift",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v11)],
     products: products,
     targets: targets,
     swiftLanguageVersions: [.v5]

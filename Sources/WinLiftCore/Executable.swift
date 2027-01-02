@@ -50,11 +50,15 @@ public enum WinLiftError: LocalizedError, Equatable {
 /// does not read its payload into memory. Validation does not establish safety.
 public enum PEInspector {
     public static func inspect(_ url: URL) throws -> ExecutableInfo {
+        try inspectImage(url, allowLibrary: false)
+    }
+
+    static func inspectImage(_ url: URL, allowLibrary: Bool) throws -> ExecutableInfo {
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         guard url.isFileURL, fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else { throw WinLiftError.missingFile(url.path) }
-        guard url.pathExtension.lowercased() == "exe" else {
+        guard url.pathExtension.lowercased() == "exe" || (allowLibrary && url.pathExtension.lowercased() == "dll") else {
             throw WinLiftError.invalidExecutable(AppLanguage.text("请选择 Windows .exe 文件。", "Choose a Windows .exe file."))
         }
         let handle = try FileHandle(forReadingFrom: url)

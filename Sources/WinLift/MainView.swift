@@ -60,7 +60,7 @@ struct MainView: View {
             }
         }
         .background(Theme.background)
-        .tint(Theme.accent)
+        .accentColor(Theme.accent)
         .sheet(isPresented: $model.showSettings, onDismiss: model.resumePendingLaunches) { EngineSettingsView(model: model) }
         .sheet(isPresented: Binding(get: { model.shownPerformanceID != nil },
                                    set: { if !$0 { model.shownPerformanceID = nil } })) {
@@ -68,10 +68,11 @@ struct MainView: View {
                 GamePerformanceView(model: model, entry: entry)
             }
         }
-        .alert(AppLanguage.text("需要处理", "Attention Required"), isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
-            Button(AppLanguage.text("知道了", "OK")) { model.errorMessage = nil }
-            Button(AppLanguage.text("查看诊断", "View Diagnostics")) { model.errorMessage = nil; model.section = .diagnostics }
-        } message: { Text(model.errorMessage ?? "") }
+        .alert(isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
+            Alert(title: Text(AppLanguage.text("需要处理", "Attention Required")), message: Text(model.errorMessage ?? ""),
+                  primaryButton: .default(Text(AppLanguage.text("知道了", "OK"))),
+                  secondaryButton: .default(Text(AppLanguage.text("查看诊断", "View Diagnostics"))) { model.section = .diagnostics })
+        }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: dropTargetState.projectedValue, perform: acceptDrop)
     }
 
@@ -79,7 +80,7 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.up.forward.square.fill")
-                    .font(.system(size: 24, weight: .medium)).foregroundStyle(Theme.accent)
+                    .font(.system(size: 24, weight: .medium)).foregroundColor(Theme.accent)
                 Text("WinLift").font(.system(size: 21, weight: .semibold))
             }.padding(.top, 34).padding(.bottom, 28).padding(.horizontal, 23)
 
@@ -90,16 +91,16 @@ struct MainView: View {
                         Text(section.title).font(.system(size: 14, weight: .medium))
                         Spacer()
                         if section == .running && model.runningCount > 0 {
-                            Text("\(model.runningCount)").font(.system(size: 12)).monospacedDigit()
+                            Text("\(model.runningCount)").font(.system(size: 12)).stableDigits()
                         }
                     }
-                    .foregroundStyle(model.section == section ? Theme.accent : Color.secondary)
+                    .foregroundColor(model.section == section ? Theme.accent : Color.secondary)
                     .padding(.horizontal, 13).padding(.vertical, 11)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(model.section == section ? Theme.accent.opacity(0.10) : .clear)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle())
-                }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 4)
+                }.buttonStyle(PlainButtonStyle()).padding(.horizontal, 12).padding(.bottom, 4)
             }
             Spacer()
             Button { model.openFolder(model.store.root) } label: {
@@ -108,7 +109,7 @@ struct MainView: View {
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 6)
+            }.buttonStyle(PlainButtonStyle()).padding(.horizontal, 12).padding(.bottom, 6)
             Rectangle().fill(Theme.line).frame(height: 1)
             Button { model.refreshRuntimes(); model.showSettings = true } label: {
                 HStack(spacing: 9) {
@@ -117,15 +118,15 @@ struct MainView: View {
                         Text(AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 13, weight: .medium))
                         if let runtime = model.runtime {
                             Text(model.lowLatencyAvailable ? AppLanguage.text("内置 Wine", "Bundled Wine") : runtime.name)
-                                .font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1).help(runtime.name)
+                                .font(.system(size: 12)).foregroundColor(Theme.muted).lineLimit(1).help(runtime.name)
                         }
                     }
                     Spacer()
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    Image(systemName: "slider.horizontal.3").font(.system(size: 12)).foregroundColor(Theme.muted)
                 }
                 .padding(20)
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(model.workspaceOpening)
+            }.buttonStyle(PlainButtonStyle()).disabled(model.workspaceOpening)
         }
         .frame(width: 194).background(Theme.panel)
     }
@@ -136,7 +137,7 @@ struct MainView: View {
                 Text(model.section.title).font(.system(size: 26, weight: .semibold))
                 if model.section == .all && !model.workspaceOpening {
                     Text(AppLanguage.text("\(model.entries.count) 个应用", "\(model.entries.count) apps"))
-                        .font(.system(size: 13)).foregroundStyle(Theme.muted)
+                        .font(.system(size: 13)).foregroundColor(Theme.muted)
                 }
             }
             Spacer()
@@ -153,17 +154,17 @@ struct MainView: View {
                     Button(AppLanguage.text("添加扫描文件夹…", "Add Scan Folder…"), action: model.chooseScanFolder)
                         .disabled(model.libraryScanMode == .off)
                 } label: {
-                    Image(systemName: "arrow.trianglehead.clockwise")
+                    Image(systemName: "arrow.clockwise")
                         .accessibilityLabel(AppLanguage.text("扫描应用", "Scan Apps"))
                 }
-                .menuStyle(.borderedButton)
+                .menuStyle(BorderedButtonMenuStyle())
                 .fixedSize()
                 .help(AppLanguage.text("扫描应用", "Scan Apps"))
                 .disabled(model.workspaceOpening)
                 HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                    Image(systemName: "magnifyingglass").foregroundColor(Theme.muted)
                     let title = AppLanguage.text("搜索应用", "Search apps")
-                    TextField(title, text: $model.search, prompt: Text(title).foregroundColor(Theme.muted))
+                    TextField(title, text: $model.search)
                         .textFieldStyle(.plain)
                 }.font(.system(size: 13)).padding(9).frame(width: 145)
                     .background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 8))
@@ -172,7 +173,7 @@ struct MainView: View {
                         .frame(minWidth: 24, minHeight: 24)
                         .contentShape(Rectangle())
                 }
-                    .buttonStyle(.bordered).help(AppLanguage.text("添加 EXE（⌘O）", "Add EXE (⌘O)"))
+                    .buttonStyle(BorderedButtonStyle()).help(AppLanguage.text("添加 EXE（⌘O）", "Add EXE (⌘O)"))
             }
         }.padding(.horizontal, 30).padding(.top, 34).padding(.bottom, 24)
     }
@@ -183,7 +184,7 @@ struct MainView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(AppLanguage.text("正在打开应用库", "Opening Library"))
-                        .font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        .font(.system(size: 14)).foregroundColor(Theme.muted)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 libraryContents
@@ -205,7 +206,7 @@ struct MainView: View {
                     Spacer()
                     if model.scanningLibrary {
                         ProgressView().controlSize(.mini)
-                        Text(AppLanguage.text("正在扫描应用", "Scanning for apps")).foregroundStyle(Theme.muted)
+                        Text(AppLanguage.text("正在扫描应用", "Scanning for apps")).foregroundColor(Theme.muted)
                     }
                 }.font(.system(size: 12)).padding(.horizontal, 30)
             }
@@ -216,13 +217,13 @@ struct MainView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 15).fill(Theme.accent.opacity(0.09)).frame(width: 58, height: 58)
                         Image(systemName: model.section == .running ? "play.rectangle" : "arrow.down.app")
-                            .font(.system(size: 24, weight: .medium)).foregroundStyle(Theme.accent)
+                            .font(.system(size: 24, weight: .medium)).foregroundColor(Theme.accent)
                     }.padding(.bottom, 5)
                     Text(emptyTitle).font(.system(size: 22, weight: .medium))
-                    Text(emptyDetail).font(.system(size: 13)).foregroundStyle(Theme.muted)
+                    Text(emptyDetail).font(.system(size: 13)).foregroundColor(Theme.muted)
                         .multilineTextAlignment(.center).lineSpacing(6)
                     if model.entries.isEmpty {
-                        Button(AppLanguage.text("选择 EXE 文件", "Choose EXE"), action: model.chooseFiles).buttonStyle(.borderedProminent).padding(.top, 8)
+                        Button(AppLanguage.text("选择 EXE 文件", "Choose EXE"), action: model.chooseFiles).primaryAction().padding(.top, 8)
                     }
                 }
                 Spacer()
@@ -261,13 +262,13 @@ struct MainView: View {
 
     private var dropBar: some View {
         HStack(spacing: 14) {
-            Image(systemName: "arrow.down.to.line.compact").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.accent)
+            Image(systemName: "arrow.down.to.line.compact").font(.system(size: 22, weight: .light)).foregroundColor(Theme.accent)
             VStack(alignment: .leading, spacing: 5) {
                 Text(dropTargeted ? AppLanguage.text("松开即可添加", "Release to Add") : AppLanguage.text("拖入 .exe 文件", "Drop an .exe File"))
                     .font(.system(size: 13, weight: .medium))
                 if model.importing {
                     Text(AppLanguage.text("正在导入应用…", "Importing apps…"))
-                        .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        .font(.system(size: 12)).foregroundColor(Theme.muted)
                 }
             }
             Spacer()
@@ -284,7 +285,7 @@ struct MainView: View {
     private var diagnostics: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label(AppLanguage.text("实时预览 · 最近 400 行", "Live Preview · Last 400 Lines"), systemImage: "terminal").foregroundStyle(Theme.muted)
+                Label(AppLanguage.text("实时预览 · 最近 400 行", "Live Preview · Last 400 Lines"), systemImage: "terminal").foregroundColor(Theme.muted)
                 Spacer()
                 Button(AppLanguage.text("打开日志文件夹", "Open Logs Folder")) { model.openFolder(model.store.logsDirectory) }
                 Button(AppLanguage.text("复制预览", "Copy Preview"), action: model.copyLogs).disabled(model.logs.isEmpty)
@@ -293,12 +294,12 @@ struct MainView: View {
             ScrollView {
                 Text(model.logs.isEmpty ? AppLanguage.text("尚无运行日志。添加并启动一个 EXE 后，日志会出现在这里。", "Launch an EXE to see its logs here.") : model.logs.joined(separator: "\n"))
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Theme.muted).textSelection(.enabled)
+                    .foregroundColor(Theme.muted).selectableText()
                     .frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
             }.background(Theme.panel).clipShape(RoundedRectangle(cornerRadius: 10))
             Text(AppLanguage.text("完整日志保存在 Logs。WinLift 会自动清理超过 30 天的诊断记录。",
                                   "Full logs are saved in Logs. WinLift automatically removes diagnostics older than 30 days."))
-                .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                .font(.system(size: 10)).foregroundColor(Theme.muted)
         }.padding(.horizontal, 30).padding(.bottom, 22)
     }
 
@@ -335,27 +336,27 @@ private struct ApplicationCard: View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 17, weight: .medium)).foregroundStyle(Theme.accent)
+                    .font(.system(size: 17, weight: .medium)).foregroundColor(Theme.accent)
                     .frame(width: 37, height: 37)
-                    .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Theme.accent.opacity(0.10)))
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1).help(title)
                     Text(entry.steamGame.map { "Steam · \($0.appID)" } ?? entry.architecture.displayName)
-                        .font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1)
+                        .font(.system(size: 12)).foregroundColor(Theme.muted).lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
-            Text(entry.libraryPath).font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text(entry.libraryPath).font(.system(size: 12)).foregroundColor(Theme.muted)
                 .lineLimit(1).truncationMode(.middle).help(entry.libraryPath)
 
             if let sample = model.performance[entry.id] {
                 let limit = sample.frameLimit.map { AppLanguage.text(" · 上限 \($0)", " · Cap \($0)") } ?? ""
                 Text("\(sample.framesPerSecond, specifier: "%.0f") FPS · P95 \(sample.p95Milliseconds, specifier: "%.1f") ms\(limit)")
-                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.muted).help(pacingStatus(sample.phase))
+                    .font(.system(size: 12)).stableDigits().foregroundColor(Theme.muted).help(pacingStatus(sample.phase))
             } else if (entry.adaptivePerformance == true || entry.gameSettings?.vulkanTiming == true),
                       state?.active == true {
                 Text(AppLanguage.text("等待 Vulkan 帧数据", "Waiting for Vulkan Frames"))
-                    .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    .font(.system(size: 12)).foregroundColor(Theme.muted)
             }
 
             HStack {
@@ -363,26 +364,26 @@ private struct ApplicationCard: View {
                     HStack(spacing: 5) {
                         Circle().fill(state.failed ? Theme.accent : state.active ? Color.green : Theme.muted).frame(width: 6, height: 6)
                         Text(state.label).lineLimit(1)
-                    }.font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    }.font(.system(size: 12)).foregroundColor(Theme.muted)
                 }
                 Spacer(minLength: 4)
                 Button(AppLanguage.text("性能", "Performance")) { model.showPerformance(entry) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(BorderedButtonStyle())
                 if state?.active == true {
                     if model.canShowSteamWindow(entry) {
                         Button { model.showSteamWindow(entry) } label: {
                             Image(systemName: "macwindow").font(.system(size: 10)).padding(3)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(BorderedButtonStyle())
                         .accessibilityLabel(AppLanguage.text("显示 Steam", "Show Steam"))
                         .help(AppLanguage.text("显示 Steam", "Show Steam"))
                     }
                     Button { model.stop(entry) } label: { Image(systemName: "stop.fill").font(.system(size: 10)).padding(3) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(BorderedButtonStyle())
                         .help(AppLanguage.text("停止启动进程；部分子进程可能需要在应用中退出", "Stop the launcher process. Some child processes may need to be closed in the app."))
                 } else {
                     Button(AppLanguage.text("启动", "Launch")) { model.launch(entry) }
-                        .buttonStyle(.borderedProminent)
+                        .primaryAction()
                 }
             }.font(.system(size: 12, weight: .medium))
         }.padding(15).background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -418,7 +419,7 @@ private struct ApplicationCard: View {
                 Button(AppLanguage.text("在 Finder 中显示", "Show in Finder")) {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.libraryPath)])
                 }
-                Button(AppLanguage.text("从启动栏移除", "Remove from App Library"), role: .destructive) { model.remove(entry) }.disabled(state?.active == true)
+                Button(AppLanguage.text("从启动栏移除", "Remove from App Library")) { model.remove(entry) }.disabled(state?.active == true)
             }
     }
 
@@ -438,7 +439,7 @@ private struct ApplicationCard: View {
 @MainActor
 private struct EngineSettingsView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var presentationMode
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -446,9 +447,9 @@ private struct EngineSettingsView: View {
                 Text(AppLanguage.text("运行设置", "Run Settings")).font(.system(size: 23, weight: .semibold))
                 Spacer()
                 if !model.pendingLaunchIDs.isEmpty {
-                    Button(AppLanguage.text("仅添加", "Add Only")) { model.pendingLaunchIDs.removeAll(); dismiss() }
+                    Button(AppLanguage.text("仅添加", "Add Only")) { model.pendingLaunchIDs.removeAll(); presentationMode.wrappedValue.dismiss() }
                 }
-                Button(!model.pendingLaunchIDs.isEmpty && model.configurationReady ? AppLanguage.text("完成并启动", "Done and Launch") : AppLanguage.text("完成", "Done")) { dismiss() }
+                Button(!model.pendingLaunchIDs.isEmpty && model.configurationReady ? AppLanguage.text("完成并启动", "Done and Launch") : AppLanguage.text("完成", "Done")) { presentationMode.wrappedValue.dismiss() }
                     .keyboardShortcut(.defaultAction)
             }.padding(26)
             Divider()
@@ -465,21 +466,21 @@ private struct EngineSettingsView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        Text(model.libraryScanMode.detail).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        Text(model.libraryScanMode.detail).font(.system(size: 12)).foregroundColor(Theme.muted)
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
                         Label(AppLanguage.text("运行引擎", "Runtime Engine"), systemImage: "shippingbox").font(.headline)
                         if model.runtimes.isEmpty {
                             Text(AppLanguage.text("未检测到运行引擎。请选择已有的 Wine 可执行文件。", "Select an installed Wine executable to set up an engine."))
-                                .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                                .font(.system(size: 12)).foregroundColor(Theme.muted)
                         } else {
                             Picker(AppLanguage.text("使用", "Engine"), selection: $model.runtimeID) {
                                 ForEach(model.runtimes) { runtime in Text(runtime.name).tag(runtime.id) }
                             }
                             if let runtime = model.runtime {
                                 Text(runtime.executableURL.path).font(.system(size: 12))
-                                    .foregroundStyle(Theme.muted).textSelection(.enabled)
+                                    .foregroundColor(Theme.muted).selectableText()
                             }
                         }
                         HStack {
@@ -489,11 +490,11 @@ private struct EngineSettingsView: View {
                             Button(model.probing ? AppLanguage.text("检测中…", "Checking…") : AppLanguage.text("检测版本", "Check Version"), action: model.probeRuntime)
                                 .disabled(model.runtime == nil || model.probing)
                         }.controlSize(.small)
-                        Text(model.engineVersion).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
+                        Text(model.engineVersion).font(.system(size: 11, design: .monospaced)).foregroundColor(Theme.muted)
                         if model.runtime?.kind == .gamePortingToolkit {
                             Text(AppLanguage.text("使用独立容器运行 64 位 EXE。对照测试可在同一张游戏卡片上分别记录 GPTK 和内置 Mach9。",
                                                   "Standalone 64-bit EXEs run in a separate bottle. Record GPTK and bundled Mach9 on the same game card for comparison."))
-                                .font(.caption).foregroundStyle(Theme.muted)
+                                .font(.caption).foregroundColor(Theme.muted)
                         }
                     }
 
@@ -505,10 +506,10 @@ private struct EngineSettingsView: View {
                                 ForEach(model.bottles, id: \.self) { Text($0).tag($0) }
                             }
                             Text(AppLanguage.text("先在 CrossOver 创建 Windows 64 位瓶、安装所需运行库，并配置图形后端。轻启会沿用该瓶的设置。", "Create a 64-bit Windows bottle in CrossOver and set up its libraries and graphics backend. WinLift uses the bottle's settings."))
-                                .font(.system(size: 11)).foregroundStyle(Theme.muted).lineSpacing(4)
+                                .font(.system(size: 11)).foregroundColor(Theme.muted).lineSpacing(4)
                             Button(AppLanguage.text("打开 CrossOver", "Open CrossOver"), action: model.openCrossOver).controlSize(.small)
                             Text(AppLanguage.text("同一瓶内的程序共享配置；请退出程序后再更换图形设置。", "Apps in a bottle share its settings. Close the apps before changing graphics settings."))
-                                .font(.system(size: 10)).foregroundStyle(Theme.muted)
+                                .font(.system(size: 10)).foregroundColor(Theme.muted)
                         }
                     }
 
@@ -521,8 +522,18 @@ private struct EngineSettingsView: View {
                                                 "Bundled Mach9 picks DX9, DX10, DX11, DX12, or Vulkan from the game profile, launch arguments or graphics imports. Changes apply on the next launch. Per-game manual settings take priority.")
                              : AppLanguage.text("切换到内置 Mach9 后可以启用自动选择。外部引擎使用自己的图形设置。",
                                                 "Select bundled Mach9 to use auto-selection. External engines use their own graphics settings."))
-                            .font(.system(size: 12)).foregroundStyle(Theme.muted).lineSpacing(4)
+                            .font(.system(size: 12)).foregroundColor(Theme.muted).lineSpacing(4)
                     }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(AppLanguage.text("Steam 自适应 DPI", "Adaptive Steam DPI"), isOn: Binding(
+                            get: { model.steamAdaptiveDPI == true },
+                            set: { model.steamAdaptiveDPI = $0 }
+                        ))
+                        Text(AppLanguage.text("单独打开 Steam 使用 192 DPI，通过 WinLift 启动其他游戏时可切到 96 DPI。切换需要正常重开 Steam。共享容器里有游戏运行时，等下次打开 Steam 再判断。",
+                                              "Steam uses 192 DPI on its own and can switch to 96 DPI when you launch games from WinLift. Switching requires reopening Steam normally. If a game is active in its bottle, WinLift checks again the next time you open Steam."))
+                            .font(.caption).foregroundColor(Theme.muted)
+                    }.disabled(!model.lowLatencyAvailable)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Label(AppLanguage.text("文件与缓存", "Files and Caches"), systemImage: "folder").font(.headline)
@@ -538,20 +549,37 @@ private struct EngineSettingsView: View {
                         }.controlSize(.small)
                         Text(AppLanguage.text("游戏进度和已安装的文件在 GameData 里。退出游戏后，可按游戏名清理 Cache 中的渲染缓存和临时文件。",
                                               "Saves and installed files are in Game Data. Close the game before clearing its rendering cache or temporary files."))
-                            .font(.system(size: 11)).foregroundStyle(Theme.muted)
+                            .font(.system(size: 11)).foregroundColor(Theme.muted)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
                         Label(AppLanguage.text("首次使用", "Getting Started"), systemImage: "info.circle").font(.headline)
-                        Text(AppLanguage.text("内置 Wine 是免费的开源引擎，适用于 macOS 26.4 或更新版本的 Apple 芯片 Mac。", "The bundled Wine engine is free and open source. It requires an Apple Silicon Mac with macOS 26.4 or later."))
+                        Text(RuntimeDiscovery.compatibilityHint)
                         Text(AppLanguage.text("首次创建运行环境和编译着色器需要一些时间，后续启动会复用运行环境。", "First launch may take longer while WinLift prepares the environment and compiles shaders. Later launches reuse the environment."))
                         HStack {
                             Link(AppLanguage.text("Wine 官方下载", "Download Wine"), destination: URL(string: "https://www.winehq.org/download")!)
                             Link("CrossOver", destination: URL(string: "https://www.codeweavers.com/crossover")!)
-                        }.foregroundStyle(Theme.accent)
-                    }.font(.system(size: 11)).foregroundStyle(Theme.muted).lineSpacing(5)
+                        }.foregroundColor(Theme.accent)
+                    }.font(.system(size: 11)).foregroundColor(Theme.muted).lineSpacing(5)
                 }.padding(26)
             }
-        }.frame(width: 630, height: 650).background(Theme.background).tint(Theme.accent)
+        }.frame(width: 630, height: 650).background(Theme.background).accentColor(Theme.accent)
+    }
+}
+
+extension View {
+    @ViewBuilder func selectableText() -> some View {
+        if #available(macOS 12, *) { textSelection(.enabled) } else { self }
+    }
+
+    @ViewBuilder func primaryAction() -> some View {
+        if #available(macOS 12, *) { buttonStyle(.borderedProminent) }
+        else { buttonStyle(BorderedButtonStyle()) }
+    }
+}
+
+extension View {
+    @ViewBuilder func stableDigits() -> some View {
+        if #available(macOS 12, *) { monospacedDigit() } else { self }
     }
 }
